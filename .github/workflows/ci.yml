@@ -1,0 +1,112 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+    branches: [main]
+
+jobs:
+  smoke:
+    name: ${{ matrix.os }} / py${{ matrix.python }}
+    runs-on: ${{ matrix.os }}
+    env:
+      PYTHONIOENCODING: utf-8
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, windows-latest]
+        python: ['3.10', '3.12', '3.13']
+
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: ${{ matrix.python }}
+
+      - name: Show versions
+        run: |
+          python --version
+          python -c "import sqlite3; print('sqlite', sqlite3.sqlite_version)"
+
+      - name: init
+        run: python kb.py init
+
+      - name: generate sample corpus
+        run: |
+          python -c "import pathlib; p=pathlib.Path('sample'); p.mkdir(exist_ok=True); (p/'doc.md').write_text('# Sample\n\nA test document with a unique marker ZEBRA42 for retrieval checks.\n\n## Section\n\nChinese two-character terms: \u68c0\u7d22 \u9274\u522b and mixed text.\n', encoding='utf-8')"
+
+      - name: add
+        run: python kb.py add demo sample
+
+      - name: search by marker
+        run: python kb.py search ZEBRA42
+
+      - name: search Chinese two-char word
+        run: python kb.py search "检索"
+
+      - name: stats
+        run: python kb.py stats
+
+      - name: backup
+        run: python kb.py backup
+
+      - name: list backups
+        run: python kb.py backups
+
+      - name: doctor (informational)
+        shell: bash
+        run: |
+          python kb.py doctor | tee doctor.log
+          echo "--- doctor log ---"
+          cat doctor.log
+
+      - name: assert core health
+        shell: bash
+        run: |
+          python - <<'PY'
+          import sqlite3, sys
+          db = sqlite3.connect('kb.db', timeout=30)
+          n_docs = db.execute('SELECT COUNT(*) FROM docs').fetchone()[0]
+          n_files = db.execute('SELECT COUNT(DISTINCT path) FROM docs').fetchone()[0]
+          integrity = db.execute('PRAGMA integrity_check').fetchone()[0]
+          jm = db.execute('PRAGMA journal_mode').fetchone()[0]
+          db.close()
+          print('docs=%d files=%d integrity=%s journal=%s' % (n_docs, n_files, integrity, jm))
+          ok = n_docs > 0 and n_files > 0 and integrity == 'ok'
+          print('CORE_HEALTH:', 'OK' if ok else 'FAIL')
+          sys.exit(0 if ok else 1)
+          PY
+
+      - name: assert backup was created
+        shell: bash
+        run: |
+          python - <<'PY'
+          import glob, gzip, sys
+          files = sorted(glob.glob('backup/kb-*.db.gz'))
+          assert files, 'no backup file created'
+          path = files[-1]
+          with gzip.open(path, 'rb') as f:
+              head = f.read(16)
+          print('backup:', path, 'head_ok:', head[:15] == b'SQLite format 3')
+          sys.exit(0 if head[:15] == b'SQLite format 3' else 1)
+          PY
+
+      - name: mcp initialize handshake
+        shell: bash
+        run: |
+          printf '%s\n' '{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2024-11-05"}}' \
+            | python kb_mcp.py > mcp.log
+          cat mcp.log
+          grep -q '"serverInfo"' mcp.log
+          grep -q '"protocolVersion"' mcp.log
+
+      - name: mcp tools list
+        shell: bash
+        run: |
+          printf '%s\n' '{"jsonrpc":"2.0","id":2,"method":"tools/list"}' \
+            | python kb_mcp.py > tools.log
+          grep -q '"name": "search"' tools.log || grep -q '"name":"search"' tools.log
+          grep -q 'search' tools.log
+          grep -q 'stats' tools.log

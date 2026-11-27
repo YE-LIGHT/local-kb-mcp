@@ -1,0 +1,21 @@
+# ai-kb 数据与私有文件（绝不提交）
+kb.db
+kb.db-wal
+kb.db-shm
+backup/
+*.db.gz
+*.db.bak
+env.cmd
+
+# Python
+__pycache__/
+*.py[cod]
+.venv/
+venv/
+
+# OS / editor
+.DS_Store
+Thumbs.db
+*.swp
+.idea/
+.vscode/
