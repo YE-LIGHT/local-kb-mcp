@@ -1098,7 +1098,69 @@ def _semantic_ranked(query, project, limit=60):
         if r is not None:
             out.append((r[0], r[1], r[2], r[3], r[4], float(sims[idx])))
     return out[:limit]
-def _rrf_merge(kw_rows, sem_rows, k=60, k_rrf=60, w_kw=0.3, w_sem=1.0,
+
+
+_df_cache = {}
+
+
+def _doc_freq(words):
+    """块级文档频率：一次全表扫描算出多个词各出现在多少块里。
+
+    供查询级权重路由用。词只出现在少数块 = 稀有词（标识符/专名），值得
+    提高关键词权重；词出现在上千块 = 高频泛词（LoRA/模型），提高权重只会
+    把噪声顶上来。
+    """
+    words = list(dict.fromkeys(w for w in (words or []) if w))
+    if not words:
+        return {}
+    out = {w: _df_cache[w] for w in words if w in _df_cache}
+    todo = [w for w in words if w not in _df_cache]
+    if todo:
+        exprs = ", ".join(
+            "SUM(CASE WHEN body LIKE ? ESCAPE '\\' OR title LIKE ? ESCAPE '\\' THEN 1 ELSE 0 END)"
+            for _ in todo)
+        params = []
+        for w in todo:
+            like = "%" + _esc_like(w) + "%"
+            params += [like, like]
+        c = db()
+        try:
+            row = c.execute("SELECT " + exprs + " FROM docs", params).fetchone()
+        finally:
+            c.close()
+        for w, n in zip(todo, row):
+            _df_cache[w] = int(n or 0)
+            out[w] = _df_cache[w]
+    return out
+
+
+def _adaptive_w_kw(query):
+    """查询级 df 路由：按查询词的文档频率决定关键词权重。
+
+    只用含 ASCII 字母的词判断词频：中文 token 的 df 不反映"标识符稀有度"，
+    而且中文虚词（"和/的区别"）词频极高，会把 df_max 拉爆导致路由失真；
+    实测纯中文口语查询对权重不敏感（w=0.3 与 1.0 完全同分）。
+
+    df_max < 1000 → 1.0（稀有标识符，关键词与语义等权）
+    df_max ≥ 1000 → 0.2（高频泛词，压低关键词）
+
+    为什么用二值而不是线性插值：排序是离散的，权重在 0.84→1.0 之间会让
+    fp8_scaled 这类查询整档换名次（nDCG 0.095→0.624），插值没有平滑效果，
+    反而丢收益。二值路由在评估集上 0.6554 vs 插值 0.6329。
+    依据见 tmp-router-compare.py / tmp-adaptive-eval.py。
+    """
+    toks = [w for w in re.split(r"\s+", (query or "").strip()) if w]
+    toks = [w for w in toks if any(ord(ch) < 128 and ch.isalpha() for ch in w)]
+    if not toks:
+        return 0.3
+    try:
+        df_max = max(_doc_freq(toks).values())
+    except sqlite3.Error:
+        return 0.3
+    return 1.0 if df_max < 1000 else 0.2
+
+
+def _rrf_merge(kw_rows, sem_rows, k=60, k_rrf=60, w_kw=None, w_sem=1.0,
                kw_cap=20, query=None, w_exact=20.0):
     """加权 Reciprocal Rank Fusion（带精确命中保护）。
 
@@ -1107,7 +1169,11 @@ def _rrf_merge(kw_rows, sem_rows, k=60, k_rrf=60, w_kw=0.3, w_sem=1.0,
     - 反过来，精确标识符（函数名/节点名/参数名，如 EmptySD3LatentImage）在
       嵌入空间里并不突出，权重压低后会被语义候选整体挤掉 → 当某片段**完整
       包含查询串**时，给它的关键词分乘 w_exact，保证精确匹配不被稀释。
+
+    w_kw 缺省时按查询词的 df 自适应（见 _adaptive_w_kw），不再全局固定 0.3。
     """
+    if w_kw is None:
+        w_kw = _adaptive_w_kw(query)
     q = (query or "").strip().lower()
     scores = {}
     info = {}
