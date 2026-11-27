@@ -83,15 +83,50 @@ jobs:
         shell: bash
         run: |
           python - <<'PY'
-          import glob, gzip, sys
-          files = sorted(glob.glob('backup/kb-*.db.gz'))
-          assert files, 'no backup file created'
+          import glob, gzip, os, sys
+
+          def dump(title, extra=""):
+              print("----", title, extra)
+              if os.path.isdir("backup"):
+                  for p in sorted(os.listdir("backup")):
+                      fp = os.path.join("backup", p)
+                      print("  %-40s %d bytes" % (p, os.path.getsize(fp)))
+                      if p.endswith(".gz"):
+                          try:
+                              with gzip.open(fp, "rb") as f:
+                                  print("     head:", f.read(15))
+                          except Exception as e:
+                              print("     gzip error:", repr(e)[:120])
+              else:
+                  print("  (no backup dir)")
+
+          files = sorted(glob.glob("backup/kb-*.db.gz"))
+          print("found:", files)
+          if not files:
+              dump("NO BACKUP FILE")
+              sys.exit(1)
           path = files[-1]
-          with gzip.open(path, 'rb') as f:
-              head = f.read(16)
-          print('backup:', path, 'head_ok:', head[:15] == b'SQLite format 3')
-          sys.exit(0 if head[:15] == b'SQLite format 3' else 1)
+          try:
+              with gzip.open(path, "rb") as f:
+                  head = f.read(16)
+          except Exception as e:
+              dump("GZIP READ FAILED", repr(e)[:120])
+              sys.exit(1)
+          ok = head[:15] == b"SQLite format 3"
+          print("backup:", path, "head_ok:", ok, "raw:", head[:20])
+          if not ok:
+              dump("HEAD MISMATCH")
+              sys.exit(1)
           PY
+
+      - name: doctor (already captured above)
+        if: always()
+        shell: bash
+        run: |
+          echo "===== backup dir ====="
+          ls -la backup 2>/dev/null || echo "(no backup dir)"
+          echo "===== db size ====="
+          ls -la kb.db 2>/dev/null || echo "(no db)"
 
       - name: mcp initialize handshake
         shell: bash
