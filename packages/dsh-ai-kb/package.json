@@ -1,9 +1,16 @@
 {
-  "name": "dsh-ai-kb",
+  "name": "@kelight/dsh-ai-kb",
   "version": "0.1.0",
-  "private": true,
   "type": "module",
   "description": "自包含本地知识库 Host 插件 / Self-contained local knowledge-base Host plugin with search, notes, and a bundled Python backend.",
+  "keywords": [
+    "deepseek-harness",
+    "dsh",
+    "dsh-plugin",
+    "knowledge-base",
+    "rag",
+    "sqlite"
+  ],
   "main": "./index.js",
   "exports": {
     ".": "./index.js",
@@ -31,6 +38,13 @@
     "bundle": {
       "patch": "./cordis.patch.yml"
     }
+  },
+  "publishConfig": {
+    "access": "public",
+    "registry": "https://registry.npmjs.org/"
+  },
+  "engines": {
+    "node": ">=20"
   },
   "license": "MIT"
 }
