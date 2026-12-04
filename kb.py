@@ -184,7 +184,7 @@ def cmd_add(a):
     c.commit()
     print("\nimported: %d files, %d chunks (skipped unchanged: %d)" % (total_files, total_chunks, skipped))
     if total_files:
-        _auto_backup_if_stale()
+        _auto_backup_if_stale(background=False)
 
 
 QUERY_SYNONYMS = {
@@ -762,7 +762,7 @@ def _do_backup(force, say):
                 pass
 
 
-def _auto_backup_if_stale(hours=24, quiet=True):
+def _auto_backup_if_stale(hours=24, quiet=True, background=True):
     """距上次备份超过 N 小时、且库内容有变化时才备份。
 
     在每次 MCP 调用时被触发（开销只是两次 stat），因此电脑关机后
@@ -779,10 +779,12 @@ def _auto_backup_if_stale(hours=24, quiet=True):
         if last and cur_n == last.get("docs") and cur_sz == last.get("raw_size"):
             return  # 没有任何变化，不必再备份一份
         # 压缩 200MB+ 要十几秒，放到后台线程，避免阻塞 MCP 工具调用
-        import threading
-        threading.Thread(target=cmd_backup,
-                         args=(argparse.Namespace(force=False, quiet=True),),
-                         daemon=True).start()
+        args = argparse.Namespace(force=False, quiet=True)
+        if background:
+            import threading
+            threading.Thread(target=cmd_backup, args=(args,), daemon=True).start()
+        else:
+            cmd_backup(args)
     except Exception as e:
         if not quiet:
             print("[auto-backup] skipped: %r" % (e,))
