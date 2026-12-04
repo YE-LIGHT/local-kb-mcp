@@ -25,8 +25,10 @@
 - **自动切块**：按 Markdown 标题/段落切，超长段落硬切，块大小有上界
 - **增量导入**：按文件内容 SHA1 去重，内容没变的文件自动跳过
 - **编码鲁棒**：UTF-8 → GBK → GB18030 → Latin-1 回退；NUL 比例高的文件按二进制跳过
-- **三种检索**：默认关键词 + 语义**加权融合**；可切纯关键词 / 纯语义；精确标识符自动走字面
+- **四种检索模式**：混合（默认，关键词 + 语义加权融合）、纯关键词、纯语义、语义 + 阈值；精确标识符自动走字面
 - **版本化备份**：gzip 压缩、轮转保留（默认 4 份）、可选异盘镜像、SHA256 校验、防路径穿越
+- **分区概览**：`overview` 按分区给出文件/块数、主要子目录和主题词，先看地图再检索
+- **沉淀收件箱**：`inbox/<项目>/*.md` 写操作笔记，`sync` 增量入库、`rm` 连同 FTS 与向量一起撤回；MCP 侧 `deposit` 可直接写一篇并立即入库（docs + FTS + 向量，不依赖会话的文件权限）
 - **自检**：`doctor` 一条命令检查解释器、SQLite、库完整性、备份、锁、配置
 
 ## 🚀 快速开始
@@ -52,6 +54,12 @@ python kb.py search "换个说法的意思" --semantic
 python kb.py backup
 python kb.py backups
 python kb.py restore kb-20260101-120000.db.gz
+
+# 6) 概览与沉淀
+python kb.py overview                    # 各分区文件/块数、主要子目录、主题词
+python kb.py overview --project notes
+python kb.py sync                        # 把 inbox/<项目>/*.md 增量入库
+python kb.py rm "inbox\ai-kb\2026-12-04-xxx.md"   # 撤回（含 FTS/向量）
 ```
 
 ## 🧭 检索的四种模式
@@ -138,16 +146,20 @@ python kb.py embed
 
 ## 🔌 作为 MCP 服务接入
 
-可在任何支持 MCP 的宿主里注册，例如把它做成 **DeepSeek Harness** 的插件（`search` / `add` / `stats` / `list` 四个工具就会出现在会话里）。
+可在任何支持 MCP 的宿主里注册，例如把它做成 **DeepSeek Harness** 的插件（`search` / `add` / `stats` / `list` / `overview` / `deposit` 六个工具就会出现在会话里）。
 
-`kb_mcp.py` 是一个零依赖的 stdio MCP server（手写 JSON-RPC），提供四个工具：
+`kb_mcp.py` 是一个零依赖的 stdio MCP server（手写 JSON-RPC），提供六个工具：
 
 | 工具 | 作用 |
 |---|---|
 | `search` | 检索，返回来源路径 + 片段。`mode` 可选 `hybrid`（默认）/ `keyword` / `semantic` |
+| `overview` | 分区地图：文件/块数、主要子目录、主题词；不确定从哪查时先调它 |
 | `add` | 导入文件或目录 |
 | `stats` | 各分区统计 |
 | `list` | 已入库文件清单 |
+| `deposit` | 写一篇操作笔记到 `inbox/<项目>/` 并立即入库（docs+FTS+向量）；超 120 行/6KB 返回拆篇警告 |
+
+`initialize` 会返回一段 `instructions`，告诉模型什么时候该查库、库与活文件冲突时以谁为准。工具描述本身也按“用户问项目事实时”写，避免模型只在“读大文档”时才想起它。启动时若 `inbox` 有未入库笔记或状态文件里有已结束未沉淀的单元，`instructions` 末尾会附一句沉淀提醒。
 
 在支持 MCP 的宿主里注册时，推荐不写死解释器路径，用 `launch.cmd`（Windows）：
 
@@ -184,7 +196,8 @@ PDF、图片、Office 文档需要先转成文本再导入。
 ## ⚠️ 已知限制
 
 - 纯关键词模式是**子串匹配**，换个说法搜不到；需要语义召回请启用 embedding
-- 语义检索是**通用中文模型**（bge-small-zh），领域术语的语义对齐有限；术语查询请用关键词或默认混合
+- 纯关键词/混合的关键词部分按空格分词：中文整句不加空格会当成一个串匹配，建议写成 `沉淀 笔记 入库`
+- 语义检索是**通用中文模型**（bge-small-zh），领域术语的语义对齐有限；小笔记在 9 万块里可能被长文档压过，术语查询请用关键词或默认混合
 - 库到百万块量级时 `LIKE` 会变慢，届时需要换 FTS5 + 分词方案
 - `search` 返回的是**本机绝对路径**——把输出贴到公开场合前请自行脱敏
 - 单进程内用 WAL + `busy_timeout`，多进程并发写是安全的，但极高并发下仍会排队
@@ -192,3 +205,4 @@ PDF、图片、Office 文档需要先转成文本再导入。
 ## 📜 许可
 
 MIT，见 [LICENSE](LICENSE)。
+

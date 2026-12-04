@@ -29,6 +29,7 @@ import time
 # AI_KB_KEEP   备份保留份数；默认 7
 AI_KB_HOME = (os.environ.get("AI_KB_HOME") or "").strip() or os.path.dirname(os.path.abspath(__file__))
 DB_PATH = os.path.join(AI_KB_HOME, "kb.db")
+INBOX_DIR = os.path.join(AI_KB_HOME, "inbox")   # 沉淀收件箱：inbox\<项目>\*.md，kb.py sync 扫描
 TEXT_EXT = {".md", ".txt", ".markdown", ".json", ".py", ".yaml", ".yml", ".csv", ".log", ".html", ".htm"}
 SKIP_DIRS = {".git", "node_modules", "__pycache__", ".venv", "venv",
              "build", "dist", "target", "coverage"}
@@ -186,6 +187,27 @@ def cmd_add(a):
         _auto_backup_if_stale()
 
 
+QUERY_SYNONYMS = {
+    "训练了多少张图": "训练集",
+    "训练多少张": "训练集",
+    "多少张训练": "训练集",
+    "训练了几轮": "epoch",
+    "读不到词": "词库",
+    "词库多大": "词条",
+    "端口号": "端口",
+}
+
+
+def expand_query(q):
+    """把口语问法补一个库里常用的词，不替换原查询。"""
+    q = (q or "").strip()
+    extra = []
+    for k, v in QUERY_SYNONYMS.items():
+        if k in q and v not in q and v not in extra:
+            extra.append(v)
+    return q + (" " + " ".join(extra) if extra else "")
+
+
 def _esc_like(s):
     return s.replace("\\", "\\\\").replace("%", "\\%").replace("_", "\\_")
 
@@ -194,6 +216,7 @@ def cmd_search(a):
     if not os.path.exists(DB_PATH):
         print("数据库文件不存在：%s（可执行 kb.py restore <备份文件> 恢复）" % DB_PATH)
         return
+    a.query = expand_query(getattr(a, "query", ""))
     # 默认就是混合检索（--hybrid 保留为显式同义写法）；--keyword 强制纯字面
     _use_hybrid = not getattr(a, "keyword", False) and not getattr(a, "semantic", False)
     if _use_hybrid:
@@ -206,6 +229,8 @@ def cmd_search(a):
         _bare = q_raw.replace("_", "").replace("-", "").replace(".", "")
         if len(q_raw.split()) == 1 and len(q_raw) <= 48 and _bare and all(ord(c) < 128 for c in _bare):
             a.keyword = True
+            a.semantic = False
+            return cmd_search(a)
         else:
             kw = _keyword_rows_for_hybrid(q_raw, a.project)
             sem = _semantic_ranked(q_raw, a.project) if _semantic_available()[0] else []
@@ -251,6 +276,7 @@ def cmd_search(a):
         return
     c = db()
     q = a.query.strip()
+    q_low = q.lower()
     words = [w for w in re.split(r"\s+", q) if w]
     proj_where, proj_params = "", []
     if a.project:
@@ -278,7 +304,9 @@ def cmd_search(a):
     def score(r):
         body, title = r[3], r[2] or ""
         hit = sum(1 for w in words if w in body or w in title)
-        return (-hit, len(body))
+        exact = 1.0 if q_low and (q_low in body.lower() or q_low in title.lower()) else 0.0
+        bonus = _path_weight(r[1]) - 1.0
+        return (-(hit + 3.0 * exact + 2.0 * bonus + _entity_bonus(words, r[1], title)), len(body))
 
     rows = sorted(rows, key=score)[: a.k]
     print("命中 %d 条（按命中词数排序）：\n" % len(rows))
@@ -325,6 +353,75 @@ def cmd_list(a):
         print("%-12s %4d  %s" % (proj, n, path))
 
 
+def overview_text(project=None, max_groups=10):
+    """Compact topic map: per project, top path clusters plus root-file samples."""
+    if not os.path.exists(DB_PATH):
+        return "数据库文件不存在：%s（可执行 kb.py restore <备份文件> 恢复）" % DB_PATH
+    c = db()
+    where, params = "", []
+    if project:
+        where, params = " WHERE project=?", [project]
+    rows = c.execute("SELECT project,path,COUNT(*) FROM docs" + where + " GROUP BY project,path", params).fetchall()
+    trows = c.execute("SELECT DISTINCT project,path,title FROM docs" + where, params).fetchall()
+    c.close()
+    if not rows:
+        return "kb is empty."
+    topics = {}
+    hints = ["配置", "端口", "命令", "参数", "脚本", "文档", "说明", "手册",
+             "笔记", "清单", "接口", "流程", "测试", "数据", "日志", "部署",
+             "训练", "评测", "示例", "模板"]
+    for proj, path, title in trows:
+        hay = (path + " " + (title or "")).lower()
+        for term in hints:
+            if term.lower() in hay:
+                topics.setdefault(proj, {}).setdefault(term, set()).add(path)
+    by = {}
+    for proj, path, chunks in rows:
+        by.setdefault(proj, []).append((path, chunks))
+    groups_limit = max(1, int(max_groups or 10))
+    out = ["ai-kb overview · %d files / %d chunks" % (len(rows), sum(r[2] for r in rows))]
+    for proj in sorted(by):
+        items = by[proj]
+        paths = [p for p, _ in items]
+        try:
+            root = os.path.commonpath(paths)
+        except ValueError:
+            root = os.path.dirname(paths[0])
+        if any(p == root for p in paths) or os.path.isfile(root):
+            root = os.path.dirname(root)
+        groups = {}
+        for p, ch in items:
+            try:
+                rel = os.path.relpath(p, root)
+            except ValueError:
+                rel = p
+            parts = rel.split(os.sep)
+            g = "(根目录)" if len(parts) == 1 or rel.startswith("..") else parts[0]
+            gs = groups.setdefault(g, {"files": 0, "chunks": 0, "samples": []})
+            gs["files"] += 1
+            gs["chunks"] += ch
+            if len(parts) == 1:
+                gs["samples"].append(os.path.splitext(parts[0])[0])
+        out.append("[%s] %d files / %d chunks" % (proj, len(items), sum(ch for _, ch in items)))
+        shown = sorted(groups.items(), key=lambda kv: -kv[1]["files"])[:groups_limit]
+        for g, gs in shown:
+            out.append("  %-28s %4d files %7d chunks" % (g, gs["files"], gs["chunks"]))
+            if gs["samples"]:
+                out.append("     e.g. " + ", ".join(sorted(gs["samples"])[:4]))
+        tops = sorted(((t, len(ps)) for t, ps in topics.get(proj, {}).items() if ps),
+                      key=lambda kv: -kv[1])[:6]
+        if tops:
+            out.append("  topics: " + " · ".join("%s %d" % (t, n) for t, n in tops))
+        if len(groups) > len(shown):
+            out.append("  … 另有 %d 组" % (len(groups) - len(shown)))
+    out.append("\n（完整文件清单：kb.py list [--project <name>]）")
+    return "\n".join(out)
+
+
+def cmd_overview(a):
+    print(overview_text(a.project, a.max_groups))
+
+
 def cmd_drop(a):
     c = db()
     ids = [r[0] for r in c.execute("SELECT id FROM docs WHERE project=?", (a.project,)).fetchall()]
@@ -333,6 +430,124 @@ def cmd_drop(a):
     c.execute("DELETE FROM docs WHERE project=?", (a.project,))
     c.commit()
     print("dropped project %s: %d chunks" % (a.project, len(ids)))
+
+
+def cmd_rm(a):
+    """按文件路径删除索引块（含 FTS 与向量），用于沉淀纠错/撤回。"""
+    c = db()
+    target = os.path.abspath(a.path)
+    ids = [r[0] for r in c.execute(
+        "SELECT id FROM docs WHERE path=? OR path=?", (a.path, target)).fetchall()]
+    if not ids:
+        c.close()
+        print("not indexed: %s" % a.path)
+        return
+    for i in ids:
+        c.execute("DELETE FROM docs_fts WHERE rowid=?", (i,))
+    c.execute("DELETE FROM docs WHERE path=? OR path=?", (a.path, target))
+    # 向量表可能还没建（没跑过 embed），且 SQLite 变量有上限，分批删
+    try:
+        for i in range(0, len(ids), 500):
+            batch = ids[i:i + 500]
+            c.execute("DELETE FROM vecs WHERE id IN (%s)" % ",".join("?" * len(batch)), batch)
+        c.execute("UPDATE embed_meta SET count=(SELECT COUNT(*) FROM vecs) WHERE id=1")
+    except sqlite3.Error:
+        pass
+    c.commit()
+    c.close()
+    print("removed: %d chunks from %s" % (len(ids), target))
+
+
+def cmd_sync(a):
+    """扫描 inbox 下各项目目录，按目录名作为分区入库；跳过 _ 开头的目录。"""
+    if not os.path.isdir(INBOX_DIR):
+        print("inbox 不存在：%s" % INBOX_DIR)
+        return
+    projects = 0
+    for name in sorted(os.listdir(INBOX_DIR)):
+        d = os.path.join(INBOX_DIR, name)
+        if not os.path.isdir(d) or name.startswith("_") or name.startswith("."):
+            continue
+        print("[%s] %s" % (name, d))
+
+        class NS:
+            pass
+        ns = NS()
+        ns.project = name
+        ns.paths = [d]
+        cmd_add(ns)
+        projects += 1
+    if projects == 0:
+        print("inbox 里没有可入库的项目目录（_ 开头会跳过）")
+
+
+def deposit_note(project, title, content):
+    """把一篇可复用笔记写进 inbox/<project>/ 并立即入库（含向量）；返回 (path, chunks, vecs, warn)。"""
+    c = db()
+    projs = [r[0] for r in c.execute("SELECT DISTINCT project FROM docs").fetchall()]
+    if project not in projs:
+        c.close()
+        raise ValueError("未知项目：%s（可选：%s）" % (project, ", ".join(sorted(projs))))
+    raw = (content or "").strip()
+    if not raw:
+        c.close()
+        raise ValueError("content 为空")
+    d = os.path.join(INBOX_DIR, project)
+    os.makedirs(d, exist_ok=True)
+    date = time.strftime("%Y-%m-%d")
+    slug = re.sub(r"[^\w\u4e00-\u9fff-]+", "-", (title or "note").strip()).strip("-")[:48] or "note"
+    fp = os.path.join(d, "%s-%s.md" % (date, slug))
+    n = 2
+    while os.path.exists(fp):
+        fp = os.path.join(d, "%s-%s-%d.md" % (date, slug, n))
+        n += 1
+    lines = raw.count("\n") + 1
+    nbytes = len(raw.encode("utf-8"))
+    warn = ""
+    if lines > 120 or nbytes > 6000:
+        warn = ("note is %d lines / %.1fKB (soft limit 120 lines / 6KB); "
+                "split into 2 shorter notes and deposit separately" % (lines, nbytes / 1024.0))
+    with open(fp, "w", encoding="utf-8") as f:
+        f.write(raw + "\n")
+    h = hashlib.sha1(raw.encode("utf-8", "ignore")).hexdigest()
+    chunks = split_chunks(raw)
+    if not chunks:
+        os.remove(fp)
+        c.close()
+        raise ValueError("content 太短或没有可检索的段落（至少写几行正文再 deposit）")
+    now = time.time()
+    ids = []
+    for i, (t, b) in enumerate(chunks):
+        cur = c.execute("""INSERT INTO docs(project,path,chunk_no,title,body,fhash,mtime,added)
+                           VALUES(?,?,?,?,?,?,?,?)""",
+                        (project, fp, i, t, b, h, os.path.getmtime(fp), now))
+        ids.append(cur.lastrowid)
+        c.execute("INSERT INTO docs_fts(rowid,title,body) VALUES(?,?,?)", (cur.lastrowid, t, b))
+    c.commit()
+    vec_n = 0
+    try:
+        ok, _why = _semantic_available()
+        if ok and ids:
+            c.execute("CREATE TABLE IF NOT EXISTS vecs(id INTEGER PRIMARY KEY, v BLOB NOT NULL)")
+            ok_meta, _why_meta, _fp = _ensure_embed_meta(c)
+            if ok_meta:
+                vecs = _encode([b for _t, b in chunks], batch=32)
+                c.executemany("INSERT OR REPLACE INTO vecs(id, v) VALUES(?, ?)",
+                              [(ids[j], vecs[j].tobytes()) for j in range(len(ids))])
+                c.execute("UPDATE embed_meta SET count=(SELECT COUNT(*) FROM vecs) WHERE id=1")
+                c.commit()
+                vec_n = len(ids)
+    except Exception:
+        try:
+            c.rollback()
+        except Exception:
+            pass
+    c.close()
+    try:
+        _auto_backup_if_stale()
+    except Exception:
+        pass
+    return fp, len(chunks), vec_n, warn
 
 
 def cmd_rebuild(a):
@@ -410,7 +625,7 @@ def _backup_files(d=BACKUP_DIR):
             continue
         if f.endswith(".db.gz") or f.endswith(".db"):
             out.append(f)
-    return sorted(out, reverse=True)
+    return sorted(out, key=lambda f: os.path.getmtime(os.path.join(d, f)), reverse=True)
 
 
 _BACKUP_LOCK = os.path.join(AI_KB_HOME, "backup", ".backup.lock")
@@ -1021,6 +1236,55 @@ def _ensure_embed_meta(c, rebuild_if_changed=False):
 
 
 
+_NOISE_FILES = {
+    "tag_categories.json", "character_official_data.json", "nsfw_db.json",
+    "prompt_library.json", "sfw_scenes.json", "nsfw_codex.json",
+}
+_DOC_HINTS = ("handoff", "readme", "skill", "guide", "提示词", "配方", "指南", "清单", "说明", "手册", "教程")
+
+
+def _path_weight(path):
+    """检索降噪：纯数据/画廊文件降权，教程/交接/清单类升权。
+
+    只影响排序权重，不删任何内容；权重范围 0.5–1.2。
+    """
+    p = (path or "").lower().replace("\\", "/")
+    base = p.rsplit("/", 1)[-1]
+    if base in _NOISE_FILES:
+        return 0.55
+    if base.endswith(".html") and "gallery" in base:
+        return 0.5
+    if any(k in p for k in _DOC_HINTS):
+        return 1.2
+    if base.endswith(".html"):
+        return 0.8
+    return 1.0
+
+
+_HISTORY_WORDS = ("之前", "上次", "以前", "做过", "历史", "当时", "原来")
+
+
+def _intent_weight(query, path):
+    """历史意图：问“之前/上次/做过”时，优先 handoff/记录类文件。"""
+    q = query or ""
+    p = (path or "").lower()
+    if any(w in q for w in _HISTORY_WORDS) and any(
+            k in p for k in ("handoff", "记录", "历史", "history", "日志")):
+        return 1.25
+    return 1.0
+
+
+def _entity_bonus(words, path, title):
+    """ASCII 实体（插件名/模型名/LoRA 名）出现在文件名或标题里时加分。"""
+    hay = (os.path.basename(path or "") + " " + (title or "")).lower()
+    bonus = 0.0
+    for w in words:
+        wl = w.lower()
+        if len(wl) >= 4 and all(ord(c) < 128 for c in wl) and wl in hay:
+            bonus += 1.5
+    return bonus
+
+
 def _keyword_rows_for_hybrid(query, project, limit=60):
     """关键词检索的候选（内部用，与 cmd_search 同逻辑但不打印）。"""
     c = db()
@@ -1042,10 +1306,14 @@ def _keyword_rows_for_hybrid(query, project, limit=60):
     rows = c.execute(sql, params + proj_params).fetchall()
     c.close()
 
+    q_low = (query or "").lower().strip()
+
     def score(r):
         body, title = r[4], r[3] or ""
         hit = sum(1 for w in words if w in body or w in title)
-        return (-hit, len(body))
+        exact = 1.0 if q_low and (q_low in body.lower() or q_low in title.lower()) else 0.0
+        bonus = _path_weight(r[2]) - 1.0
+        return (-(hit + 3.0 * exact + 2.0 * bonus + _entity_bonus(words, r[2], title)), len(body))
 
     return sorted(rows, key=score)
 
@@ -1187,7 +1455,20 @@ def _rrf_merge(kw_rows, sem_rows, k=60, k_rrf=60, w_kw=None, w_sem=1.0,
         scores[key] = scores.get(key, 0.0) + w_sem / (k_rrf + rank)
         if key not in info:
             info[key] = (r[1], r[2], r[3], r[4])
-    merged = sorted(scores.items(), key=lambda x: x[1], reverse=True)
+    if q:
+        rare_words = [w for w in q.split() if any(c.isascii() and c.isalpha() for c in w)]
+        if rare_words:
+            df = _doc_freq(rare_words)
+            for key, (proj, path, title, body) in info.items():
+                if _path_weight(path) < 1.15:
+                    continue
+                text = ((title or "") + " " + (body or "")).lower()
+                n = sum(1 for w in rare_words if w.lower() in text and df.get(w, 10 ** 9) < 60)
+                if n:
+                    scores[key] *= 1.6 if n == 1 else 2.2
+    merged = sorted(((key, val * _path_weight(info[key][1]) * _intent_weight(q, info[key][1]))
+                     for key, val in scores.items()),
+                    key=lambda x: x[1], reverse=True)
     return [(key, val, info[key]) for key, val in merged[:k]]
 
 
@@ -1349,9 +1630,21 @@ def main():
     p.add_argument("--project", default=None)
     p.set_defaults(func=cmd_list)
 
+    p = sub.add_parser("overview")
+    p.add_argument("--project", default=None)
+    p.add_argument("--max-groups", type=int, default=10)
+    p.set_defaults(func=cmd_overview)
+
     p = sub.add_parser("drop")
     p.add_argument("project")
     p.set_defaults(func=cmd_drop)
+
+    p = sub.add_parser("sync")
+    p.set_defaults(func=cmd_sync)
+
+    p = sub.add_parser("rm")
+    p.add_argument("path", help="要移除索引的文件绝对路径")
+    p.set_defaults(func=cmd_rm)
 
     p = sub.add_parser("rebuild")
     p.set_defaults(func=cmd_rebuild)
@@ -1377,6 +1670,10 @@ def main():
 
 if __name__ == "__main__":
     main()
+
+
+
+
 
 
 

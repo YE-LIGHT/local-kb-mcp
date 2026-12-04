@@ -19,3 +19,5 @@ Thumbs.db
 *.swp
 .idea/
 .vscode/
+tests/eval_baseline.json
+tests/
