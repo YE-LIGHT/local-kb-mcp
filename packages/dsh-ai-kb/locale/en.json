@@ -1,7 +1,7 @@
 {
   "meta": {
     "title": "Local Knowledge Base",
-    "description": "Self-contained local knowledge-base plugin: bundles its backend and CLI, registers search/overview/stats tools, and keeps the data directory configurable.",
+    "description": "Self-contained local knowledge-base Host plugin with a bundled Python backend, search, overview, stats, note deposit, inbox sync, and note removal.",
     "detail": "docs/DETAIL.md"
   }
 }

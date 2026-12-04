@@ -1,7 +1,7 @@
 {
   "meta": {
     "title": "本地资料库",
-    "description": "自包含的本地知识库插件：自带后端与取数 CLI，注册检索/概览/统计工具，数据目录可配置，安装后不依赖外部 MCP 壳。",
+    "description": "自包含的本地知识库 Host 插件：自带 Python 后端，支持检索、概览、统计、笔记沉淀、收件箱同步与笔记撤回，无需外部 MCP 壳。",
     "detail": "docs/DETAIL.md"
   }
 }
