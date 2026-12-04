@@ -18,6 +18,7 @@ All notable changes to this project are documented here. The format follows [Kee
 
 - `backups`/`doctor` now order backups by modification time instead of filename, so a `kb-pre-restore-*` snapshot no longer hides the newest backup.
 - `doctor` reads the host-plugin configuration from the actual launcher path.
+- CLI `add` runs the auto-backup synchronously, so a background thread can no longer leave a stale lock that skips the next explicit backup.
 - Semantic search reports a clear note when the embedding model is missing instead of failing silently.
 - Empty-database first deposit can create a new partition after validating the project name; typos are still rejected.
 
