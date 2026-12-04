@@ -8,7 +8,7 @@ A self-contained local knowledge-base Host plugin for DeepSeek Harness. The pack
 
 ### Install
 
-1. Install this directory as a local DSH plugin, use the packaged release asset, or install the published package: `dsh plugin add @kelight/dsh-ai-kb`.
+1. Install this directory as a local DSH plugin, use the packaged release asset, or install the published package: `dsh plugin add dsh-local-kb-host`.
 2. Start a new DSH session. The plugin creates its data directory on first use: `%LOCALAPPDATA%\ai-kb` on Windows or `~/.ai-kb` on Linux/macOS.
 3. Install Python 3.10+ if it is not already available. The plugin auto-detects `python` / `py -3`, or you can set `pythonPath`.
 4. Optional semantic search: install `onnxruntime`, `tokenizers`, and `numpy`, then place `model.onnx` and `tokenizer.json` under `<dataDir>/models/bge-small-zh-v1.5/`, or set `AI_KB_EMBED_MODEL`. Missing dependencies or models fall back to keyword search.
@@ -39,7 +39,7 @@ Do not enable this Host plugin and the legacy MCP wrapper at the same time, or t
 
 ### 安装
 
-1. 把本目录作为本地 DSH 插件安装，或使用 release 中的打包产物，或安装 npm 包：`dsh plugin add @kelight/dsh-ai-kb`。
+1. 把本目录作为本地 DSH 插件安装，或使用 release 中的打包产物，或安装 npm 包：`dsh plugin add dsh-local-kb-host`。
 2. 新建 DSH 会话。首次使用会创建数据目录：Windows 为 `%LOCALAPPDATA%\ai-kb`，Linux/macOS 为 `~/.ai-kb`。
 3. 确保系统有 Python 3.10+。插件会自动查找 `python` / `py -3`，也可以手动设置 `pythonPath`。
 4. 可选语义检索：安装 `onnxruntime`、`tokenizers` 和 `numpy`，把 `model.onnx` 与 `tokenizer.json` 放到 `<dataDir>/models/bge-small-zh-v1.5/`，或设置 `AI_KB_EMBED_MODEL`。依赖或模型缺失时自动回退关键词检索。
@@ -63,3 +63,4 @@ Do not enable this Host plugin and the legacy MCP wrapper at the same time, or t
 - `aikb_rm`：删除 inbox 笔记并移到 `inbox/_trash/`。
 
 不要同时启用本 Host 插件和旧 MCP 壳，否则会重复注入使用说明。
+

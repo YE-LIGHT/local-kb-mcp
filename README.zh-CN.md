@@ -159,7 +159,7 @@ Linux/macOS 可直接运行 `python3 <AI_KB_HOME>/kb_mcp.py`。启动器会依�
 
 自包含 Host 插件位于 [`packages/dsh-ai-kb`](packages/dsh-ai-kb/)，自带 Python 后端，不需要另外配置 MCP Server。
 
-1. 从 [插件 release](https://github.com/YE-LIGHT/local-kb-mcp/releases/tag/plugin-v0.1.0) 下载 `dsh-ai-kb-0.1.0.tgz`，或把 `packages/dsh-ai-kb` 作为本地插件目录安装。
+1. 从 npm 安装：`dsh plugin add dsh-local-kb-host`，包名为 [`dsh-local-kb-host`](https://www.npmjs.com/package/dsh-local-kb-host)。也可以下载 release 中的打包产物，或把 `packages/dsh-ai-kb` 作为本地插件目录安装。
 2. 新建 DSH 会话。插件会注册 `aikb_search`、`aikb_overview`、`aikb_stats`、`aikb_deposit`、`aikb_sync`、`aikb_rm`。
 3. 可选：配置 `dataDir` 和 `pythonPath`。默认数据目录在 Windows 为 `%LOCALAPPDATA%\ai-kb`，Linux/macOS 为 `~/.ai-kb`。
 
