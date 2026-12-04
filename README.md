@@ -192,6 +192,7 @@ Supported extensions: `.md`, `.txt`, `.markdown`, `.json`, `.py`, `.yaml`, `.yml
 ## Documentation
 
 - [简体中文说明](README.zh-CN.md)
+- [Changelog](CHANGELOG.md)
 - [Compatibility and upgrade guide](COMPATIBILITY.md)
 - [Knowledge-distillation specification](docs/distill-spec.md)
 - [DeepSeek Harness plugin guide](packages/dsh-ai-kb/README.md)

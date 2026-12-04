@@ -192,6 +192,7 @@ Windows 下可把本地覆盖配置写入 `launch.cmd` 同目录的 `env.cmd`，
 ## 文档
 
 - [English README](README.md)
+- [更新日志](CHANGELOG.md)
 - [兼容性与升级指南](COMPATIBILITY.md)
 - [知识沉淀规范](docs/distill-spec.md)
 - [DeepSeek Harness 插件指南](packages/dsh-ai-kb/README.md)

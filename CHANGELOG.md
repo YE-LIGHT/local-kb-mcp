@@ -1,0 +1,80 @@
+# Changelog
+
+All notable changes to this project are documented here. The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and the project uses [Semantic Versioning](https://semver.org/).
+
+## [1.2.1] - 2026-12-04
+
+### Added
+
+- `overview` command and MCP tool: partition map with file/chunk counts, path groups, and topic terms.
+- Knowledge-inbox workflow: `deposit`, `sync`, and `rm` commands plus MCP tools; notes live under `inbox/<project>/` and removed notes move to `inbox/_trash/`.
+- `deposit` writes embeddings for new chunks when the local BGE model is available; otherwise returns `vecs: 0` and falls back to keyword search.
+- MCP server instructions and a unified no-hits message, so hosts know when to search and when to say “not found”.
+- Ranking: path-aware weights for noisy data/HTML files, history-intent boost, rare ASCII term boost, exact-identifier bonus, entity bonus, a small synonym table, and automatic project-filter fallback when a filtered search returns nothing.
+- `sync`/`rm` support in the CLI and MCP server; `rm` only accepts paths under `inbox/`.
+- Optional length guard on deposited notes: warns above 120 lines / 6 KB instead of rejecting.
+
+### Fixed
+
+- `backups`/`doctor` now order backups by modification time instead of filename, so a `kb-pre-restore-*` snapshot no longer hides the newest backup.
+- `doctor` reads the host-plugin configuration from the actual launcher path.
+- Semantic search reports a clear note when the embedding model is missing instead of failing silently.
+- Empty-database first deposit can create a new partition after validating the project name; typos are still rejected.
+
+### Changed
+
+- `SERVER_VERSION` is now `1.2.1`.
+- README and compatibility notes document npm installation, overview, inbox commands, and the Chinese-tokenization limitation.
+
+## [1.2.0] - 2026-11-27
+
+### Added
+
+- Query-level adaptive keyword weight: rare ASCII terms (`df < 1000`) use weight 1.0, common ASCII terms (`df >= 1000`) use 0.2, and pure-Chinese queries use 0.3.
+- Document-frequency counts use ASCII terms only and are cached in-process.
+
+### Changed
+
+- Binary routing replaces linear interpolation for the keyword weight; measured nDCG 0.6554 versus 0.6329.
+
+## [1.1.0] - 2026-11-27
+
+### Added
+
+- Hybrid search as the default mode: weighted fusion of keyword and semantic results.
+- Exact-identifier protection: a single ASCII token (function name, node name) automatically uses literal keyword search.
+- Local semantic search with a BGE-zh ONNX model, `kb.py embed`, `--semantic`, and `--min-score`.
+- Index binding checks in `embed_meta` (model SHA256, dimension, chunk settings) that block stale semantic queries until re-indexing.
+- In-process vector cache; semantic p95 latency dropped from 664 ms to 287 ms.
+
+## [1.0.1] - 2026-11-27
+
+### Fixed
+
+- `doctor` no longer fails when optional components are missing (FTS5, `launch.cmd`).
+- The `launch.cmd` check runs only on Windows.
+- UTF-8 standard output on Windows avoids Chinese `UnicodeEncodeError`.
+- CI asserts core invariants directly: docs > 0, integrity = ok, and valid SQLite backup files.
+
+## [1.0.0] - 2026-11-27
+
+### Added
+
+- Multi-partition SQLite knowledge base with SHA1 deduplication and incremental imports.
+- Keyword search with OR-combined terms, hit-count ranking, and Chinese bigrams.
+- Versioned backups: gzip compression, rotation, SHA256 checks, and path-traversal protection.
+- Zero-dependency stdio MCP server with `search`, `add`, `stats`, and `list`.
+- `doctor` command with twelve health checks.
+
+## DSH Host plugin (npm `dsh-local-kb-host`)
+
+### 0.1.2 - 2026-12-05
+
+- Renamed the npm package to `dsh-local-kb-host`; install with `dsh plugin add dsh-local-kb-host`.
+- Root-level `dsh.bundle` manifest so the npm tarball is self-contained.
+- Documented npm installation in all READMEs.
+
+### 0.1.0 - 2026-12-04
+
+- First Host-plugin release (`plugin-v0.1.0`): bundled Python backend and JSON CLI.
+- Six tools: `aikb_search`, `aikb_overview`, `aikb_stats`, `aikb_deposit`, `aikb_sync`, and `aikb_rm`.
