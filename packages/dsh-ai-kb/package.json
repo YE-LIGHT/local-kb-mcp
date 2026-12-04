@@ -1,0 +1,36 @@
+{
+  "name": "dsh-ai-kb",
+  "version": "0.1.0",
+  "private": true,
+  "type": "module",
+  "description": "本地知识库 Host 插件：自带 Python 后端，注册 search/overview/stats/deposit/sync/rm，数据目录可配。",
+  "main": "./index.js",
+  "exports": {
+    ".": "./index.js",
+    "./icon": "./icon.svg",
+    "./locale/*.json": "./locale/*.json"
+  },
+  "files": [
+    "LICENSE",
+    "index.js",
+    "backend/kb.py",
+    "backend/kb_cli.py",
+    "cordis.patch.yml",
+    "locale/*.json",
+    "docs",
+    "icon.svg",
+    "icon.png",
+    "README.md"
+  ],
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/YE-LIGHT/local-kb-mcp.git",
+    "directory": "packages/dsh-ai-kb"
+  },
+  "dsh": {
+    "bundle": {
+      "patch": "./cordis.patch.yml"
+    }
+  },
+  "license": "MIT"
+}

@@ -1,0 +1,1693 @@
+#!/usr/bin/env python
+# -*- coding: utf-8 -*-
+"""本地 AI 资料库（SQLite，多项目分区）
+
+用法：
+  python kb.py add <project> <path...>     导入文件或目录（自动切块、去重）
+  python kb.py search "<查询>" [--project P] [-k 8] [--chars 900] [--full]
+  python kb.py stats                       各分区统计
+  python kb.py list [--project P]          已入库文件清单
+  python kb.py drop <project>              删除某分区
+  python kb.py rebuild                     重建 FTS 索引（备用）
+
+数据位置：$AI_KB_HOME/kb.db（默认=脚本所在目录；单文件，可备份/迁移）
+"""
+import argparse
+import gzip
+import hashlib
+import json
+import os
+import re
+import shutil
+import sqlite3
+import sys
+import time
+
+# ---- 路径配置（可移植：不含任何用户私有路径）----
+# AI_KB_HOME   数据目录；默认＝本脚本所在目录
+# AI_KB_MIRROR 可选的异盘镜像目录；未设置则不镜像
+# AI_KB_KEEP   备份保留份数；默认 7
+AI_KB_HOME = (os.environ.get("AI_KB_HOME") or "").strip() or os.path.dirname(os.path.abspath(__file__))
+DB_PATH = os.path.join(AI_KB_HOME, "kb.db")
+INBOX_DIR = os.path.join(AI_KB_HOME, "inbox")   # 沉淀收件箱：inbox\<项目>\*.md，kb.py sync 扫描
+TEXT_EXT = {".md", ".txt", ".markdown", ".json", ".py", ".yaml", ".yml", ".csv", ".log", ".html", ".htm"}
+SKIP_DIRS = {".git", "node_modules", "__pycache__", ".venv", "venv",
+             "build", "dist", "target", "coverage"}
+CHUNK = int((os.environ.get("AI_KB_CHUNK") or "480").strip() or 480)
+OVERLAP = int((os.environ.get("AI_KB_OVERLAP") or "80").strip() or 80)
+
+
+def db():
+    os.makedirs(os.path.dirname(DB_PATH), exist_ok=True)
+    # timeout = busy_timeout：多进程并发写时排队等待而不是立刻报 "database is locked"
+    c = sqlite3.connect(DB_PATH, timeout=30)
+    try:
+        c.execute("PRAGMA journal_mode=WAL")   # 读写不互斥，跨进程并发更稳
+        c.execute("PRAGMA busy_timeout=30000")
+        c.execute("PRAGMA synchronous=NORMAL")
+    except sqlite3.Error:
+        pass
+    c.execute("""CREATE TABLE IF NOT EXISTS docs(
+        id INTEGER PRIMARY KEY AUTOINCREMENT,
+        project TEXT NOT NULL,
+        path TEXT NOT NULL,
+        chunk_no INTEGER NOT NULL,
+        title TEXT,
+        body TEXT NOT NULL,
+        fhash TEXT NOT NULL,
+        mtime REAL,
+        added REAL
+    )""")
+    c.execute("""CREATE VIRTUAL TABLE IF NOT EXISTS docs_fts USING fts5(
+        title, body, content='docs', content_rowid='id', tokenize='trigram')""")
+    c.execute("CREATE INDEX IF NOT EXISTS idx_docs_project ON docs(project)")
+    c.execute("CREATE INDEX IF NOT EXISTS idx_docs_path ON docs(path)")
+    c.commit()
+    return c
+
+
+def read_text(fp):
+    """Read a text file robustly: strip NULs, skip binaries, fall back GBK.
+
+    Returns None when the file looks binary (should be skipped).
+    """
+    try:
+        raw = open(fp, "rb").read()
+    except OSError:
+        return None
+    if not raw:
+        return ""
+    if b"\x00" in raw:
+        nul_ratio = raw.count(b"\x00") / float(len(raw))
+        if nul_ratio > 0.01:
+            return None  # binary
+        raw = raw.replace(b"\x00", b"")
+    for enc in ("utf-8", "gbk", "gb18030", "latin-1"):
+        try:
+            return raw.decode(enc)
+        except UnicodeDecodeError:
+            continue
+    return raw.decode("utf-8", "ignore")
+
+
+def split_chunks(text, size=CHUNK, overlap=OVERLAP):
+    text = text.replace("\r\n", "\n")
+    paras = re.split(r"\n(?=#{1,6}\s)|\n{2,}", text)
+    chunks, cur = [], ""
+    for p in paras:
+        p = p.strip("\n")
+        if not p.strip():
+            continue
+        # 单段本身超长（例如单换行的长文本）时先硬切，保证块大小有上界
+        while len(p) > size:
+            if cur:
+                chunks.append(cur)
+                cur = ""
+            chunks.append(p[:size])
+            p = p[size - overlap:]
+            if not p.strip():
+                break
+        if not p.strip():
+            continue
+        if len(cur) + len(p) + 1 > size and cur:
+            chunks.append(cur)
+            cur = cur[-overlap:] + "\n" + p
+        else:
+            cur = (cur + "\n" + p) if cur else p
+    if cur.strip():
+        chunks.append(cur)
+    out = []
+    for ch in chunks:
+        ch = ch.strip()
+        if len(ch) < 20:
+            continue
+        first = ch.split("\n", 1)[0][:80]
+        out.append((first, ch))
+    return out
+
+
+def iter_files(paths):
+    for p in paths:
+        p = os.path.abspath(p)
+        if os.path.isfile(p):
+            if os.path.splitext(p)[1].lower() in TEXT_EXT:
+                try:
+                    if os.path.getsize(p) <= 8 * 1024 * 1024:
+                        yield p
+                except OSError:
+                    pass
+        elif os.path.isdir(p):
+            for root, dirs, files in os.walk(p):
+                dirs[:] = [d for d in dirs if d not in SKIP_DIRS and not d.startswith(".")]
+                for fn in files:
+                    fp = os.path.join(root, fn)
+                    if os.path.splitext(fn)[1].lower() in TEXT_EXT:
+                        try:
+                            if os.path.getsize(fp) > 8 * 1024 * 1024:
+                                continue
+                        except OSError:
+                            continue
+                        yield fp
+
+
+def cmd_add(a):
+    c = db()
+    total_files = total_chunks = skipped = 0
+    for fp in iter_files(a.paths):
+        raw = read_text(fp)
+        if raw is None:
+            print("  skip(binary) %s" % os.path.basename(fp))
+            continue
+        if not raw.strip():
+            continue
+        h = hashlib.sha1(raw.encode("utf-8", "ignore")).hexdigest()
+        old = c.execute("SELECT DISTINCT fhash FROM docs WHERE path=?", (fp,)).fetchall()
+        if old and all(r[0] == h for r in old):
+            skipped += 1
+            continue
+        # 删除旧行时必须同步清理 FTS 索引，否则会留下 dangling 行
+        old_ids = [r[0] for r in c.execute("SELECT id FROM docs WHERE path=?", (fp,)).fetchall()]
+        for oid in old_ids:
+            c.execute("DELETE FROM docs_fts WHERE rowid=?", (oid,))
+        c.execute("DELETE FROM docs WHERE path=?", (fp,))
+        chunks = split_chunks(raw)
+        mtime = os.path.getmtime(fp)
+        now = time.time()
+        for i, (title, body) in enumerate(chunks):
+            cur = c.execute("""INSERT INTO docs(project,path,chunk_no,title,body,fhash,mtime,added)
+                               VALUES(?,?,?,?,?,?,?,?)""",
+                            (a.project, fp, i, title, body, h, mtime, now))
+            c.execute("INSERT INTO docs_fts(rowid,title,body) VALUES(?,?,?)", (cur.lastrowid, title, body))
+        total_files += 1
+        total_chunks += len(chunks)
+        print("  + %-66s %3d chunks" % (os.path.basename(fp), len(chunks)))
+    c.commit()
+    print("\nimported: %d files, %d chunks (skipped unchanged: %d)" % (total_files, total_chunks, skipped))
+    if total_files:
+        _auto_backup_if_stale()
+
+
+QUERY_SYNONYMS = {
+    "训练了多少张图": "训练集",
+    "训练多少张": "训练集",
+    "多少张训练": "训练集",
+    "训练了几轮": "epoch",
+    "读不到词": "词库",
+    "词库多大": "词条",
+    "端口号": "端口",
+}
+
+
+def expand_query(q):
+    """把口语问法补一个库里常用的词，不替换原查询。"""
+    q = (q or "").strip()
+    extra = []
+    for k, v in QUERY_SYNONYMS.items():
+        if k in q and v not in q and v not in extra:
+            extra.append(v)
+    return q + (" " + " ".join(extra) if extra else "")
+
+
+def _esc_like(s):
+    return s.replace("\\", "\\\\").replace("%", "\\%").replace("_", "\\_")
+
+
+def cmd_search(a):
+    if not os.path.exists(DB_PATH):
+        print("数据库文件不存在：%s（可执行 kb.py restore <备份文件> 恢复）" % DB_PATH)
+        return
+    a.query = expand_query(getattr(a, "query", ""))
+    # 默认就是混合检索（--hybrid 保留为显式同义写法）；--keyword 强制纯字面
+    _use_hybrid = not getattr(a, "keyword", False) and not getattr(a, "semantic", False)
+    if _use_hybrid:
+        q_raw = (a.query or "").strip()
+        if not q_raw:
+            print("empty query")
+            return
+        # 单个 ASCII 标识符（函数名/节点名/参数名，如 EmptySD3LatentImage）：
+        # 嵌入模型对它没有优势，混合反而会稀释精确匹配，直接走关键词。
+        _bare = q_raw.replace("_", "").replace("-", "").replace(".", "")
+        if len(q_raw.split()) == 1 and len(q_raw) <= 48 and _bare and all(ord(c) < 128 for c in _bare):
+            a.keyword = True
+            a.semantic = False
+            return cmd_search(a)
+        else:
+            kw = _keyword_rows_for_hybrid(q_raw, a.project)
+            sem = _semantic_ranked(q_raw, a.project) if _semantic_available()[0] else []
+            if not kw and not sem:
+                print("没有命中。")
+                return
+            merged = _rrf_merge(kw, sem, k=max(a.k, 10), query=q_raw)
+            print("混合检索（关键词 + 语义 RRF）命中 %d 条：\n" % min(len(merged), a.k))
+            for i, (rid, score, (proj, path, title, body)) in enumerate(merged[:a.k], 1):
+                print("=" * 78)
+                print("[%d] rrf=%.4f  %s | %s" % (i, score, proj, os.path.basename(path)))
+                print("    %s" % path)
+                print("-" * 78)
+                print(body if a.full else body[:a.chars])
+                if not a.full and len(body) > a.chars:
+                    print("…（共 %d 字，--full 看全文）" % len(body))
+                print()
+            return
+    if getattr(a, "semantic", False):
+        if not (a.query or "").strip():
+            print("empty query")
+            return
+        rows = _semantic_rows(a.query, a)
+        if rows is None:
+            return
+        min_score = float(getattr(a, "min_score", 0.0) or 0.0)
+        if min_score > 0:
+            rows = [r for r in rows if r[0] >= min_score]
+            if not rows:
+                print("没有达到相似度阈值 %.2f 的结果（库中可能没有相关内容）。" % min_score)
+                return
+        print("语义检索（余弦相似度）命中 %d 条%s：\n" % (
+            min(len(rows), a.k), ("（阈值 ≥%.2f）" % min_score) if min_score > 0 else ""))
+        for i, (score, rid, proj, path, title, body) in enumerate(rows[:a.k], 1):
+            print("=" * 78)
+            print("[%d] %.4f  %s | %s" % (i, score, proj, os.path.basename(path)))
+            print("    %s" % path)
+            print("-" * 78)
+            print(body if a.full else body[:a.chars])
+            if not a.full and len(body) > a.chars:
+                print("…（共 %d 字，--full 看全文）" % len(body))
+            print()
+        return
+    c = db()
+    q = a.query.strip()
+    q_low = q.lower()
+    words = [w for w in re.split(r"\s+", q) if w]
+    proj_where, proj_params = "", []
+    if a.project:
+        proj_where = " AND d.project IN (%s)" % ",".join("?" * len(a.project.split(",")))
+        proj_params = a.project.split(",")
+
+    conds, params = [], []
+    for w in words:
+        conds.append("(d.body LIKE ? ESCAPE '\\' OR d.title LIKE ? ESCAPE '\\')")
+        params += ["%" + _esc_like(w) + "%", "%" + _esc_like(w) + "%"]
+    sql = ("SELECT d.project,d.path,d.title,d.body FROM docs d WHERE (" + " OR ".join(conds) + ")" + proj_where +
+           " LIMIT 500")
+    rows = c.execute(sql, params + proj_params).fetchall()
+
+    if not rows and len(words) > 1:
+        like = "%" + _esc_like(q.replace(" ", "")) + "%"
+        sql = ("SELECT d.project,d.path,d.title,d.body FROM docs d WHERE (d.body LIKE ? ESCAPE '\\' OR d.title LIKE ? ESCAPE '\\')" +
+               proj_where + " LIMIT 500")
+        rows = c.execute(sql, [like, like] + proj_params).fetchall()
+
+    if not rows:
+        print("没有命中。试试更短的关键词，或去掉 --project 限制。")
+        return
+
+    def score(r):
+        body, title = r[3], r[2] or ""
+        hit = sum(1 for w in words if w in body or w in title)
+        exact = 1.0 if q_low and (q_low in body.lower() or q_low in title.lower()) else 0.0
+        bonus = _path_weight(r[1]) - 1.0
+        return (-(hit + 3.0 * exact + 2.0 * bonus + _entity_bonus(words, r[1], title)), len(body))
+
+    rows = sorted(rows, key=score)[: a.k]
+    print("命中 %d 条（按命中词数排序）：\n" % len(rows))
+    for i, (proj, path, title, body) in enumerate(rows, 1):
+        print("=" * 78)
+        print("[%d] %s | %s" % (i, proj, os.path.basename(path)))
+        print("    %s" % path)
+        print("-" * 78)
+        print(body if a.full else body[: a.chars])
+        if not a.full and len(body) > a.chars:
+            print("…（共 %d 字，--full 看全文）" % len(body))
+        print()
+
+
+def cmd_stats(a):
+    if not os.path.exists(DB_PATH):
+        print("数据库文件不存在：%s（可执行 kb.py restore <备份文件> 恢复）" % DB_PATH)
+        return
+    c = db()
+    rows = c.execute("SELECT project, COUNT(DISTINCT path), COUNT(*) FROM docs GROUP BY project ORDER BY 3 DESC").fetchall()
+    if not rows:
+        print("kb is empty.")
+        return
+    print("%-16s %8s %10s" % ("project", "files", "chunks"))
+    for proj, files, chunks in rows:
+        print("%-16s %8d %10d" % (proj, files, chunks))
+    tot = c.execute("SELECT COUNT(DISTINCT path), COUNT(*), SUM(LENGTH(body)) FROM docs").fetchone()
+    print("-" * 36)
+    print("%-16s %8d %10d  (%.1f wan chars)" % ("TOTAL", tot[0], tot[1], (tot[2] or 0) / 10000))
+    print("\nDB:", DB_PATH, "(%.1f MB)" % (os.path.getsize(DB_PATH) / 1048576))
+
+
+def cmd_list(a):
+    if not os.path.exists(DB_PATH):
+        print("数据库文件不存在：%s（可执行 kb.py restore <备份文件> 恢复）" % DB_PATH)
+        return
+    c = db()
+    if a.project:
+        rows = c.execute("SELECT project,path,COUNT(*) FROM docs WHERE project=? GROUP BY path ORDER BY path",
+                         (a.project,)).fetchall()
+    else:
+        rows = c.execute("SELECT project,path,COUNT(*) FROM docs GROUP BY project,path ORDER BY project,path").fetchall()
+    for proj, path, n in rows:
+        print("%-12s %4d  %s" % (proj, n, path))
+
+
+def overview_text(project=None, max_groups=10):
+    """Compact topic map: per project, top path clusters plus root-file samples."""
+    if not os.path.exists(DB_PATH):
+        return "数据库文件不存在：%s（可执行 kb.py restore <备份文件> 恢复）" % DB_PATH
+    c = db()
+    where, params = "", []
+    if project:
+        where, params = " WHERE project=?", [project]
+    rows = c.execute("SELECT project,path,COUNT(*) FROM docs" + where + " GROUP BY project,path", params).fetchall()
+    trows = c.execute("SELECT DISTINCT project,path,title FROM docs" + where, params).fetchall()
+    c.close()
+    if not rows:
+        return "kb is empty."
+    topics = {}
+    hints = ["配置", "端口", "命令", "参数", "脚本", "文档", "说明", "手册",
+             "笔记", "清单", "接口", "流程", "测试", "数据", "日志", "部署",
+             "训练", "评测", "示例", "模板"]
+    for proj, path, title in trows:
+        hay = (path + " " + (title or "")).lower()
+        for term in hints:
+            if term.lower() in hay:
+                topics.setdefault(proj, {}).setdefault(term, set()).add(path)
+    by = {}
+    for proj, path, chunks in rows:
+        by.setdefault(proj, []).append((path, chunks))
+    groups_limit = max(1, int(max_groups or 10))
+    out = ["ai-kb overview · %d files / %d chunks" % (len(rows), sum(r[2] for r in rows))]
+    for proj in sorted(by):
+        items = by[proj]
+        paths = [p for p, _ in items]
+        try:
+            root = os.path.commonpath(paths)
+        except ValueError:
+            root = os.path.dirname(paths[0])
+        if any(p == root for p in paths) or os.path.isfile(root):
+            root = os.path.dirname(root)
+        groups = {}
+        for p, ch in items:
+            try:
+                rel = os.path.relpath(p, root)
+            except ValueError:
+                rel = p
+            parts = rel.split(os.sep)
+            g = "(根目录)" if len(parts) == 1 or rel.startswith("..") else parts[0]
+            gs = groups.setdefault(g, {"files": 0, "chunks": 0, "samples": []})
+            gs["files"] += 1
+            gs["chunks"] += ch
+            if len(parts) == 1:
+                gs["samples"].append(os.path.splitext(parts[0])[0])
+        out.append("[%s] %d files / %d chunks" % (proj, len(items), sum(ch for _, ch in items)))
+        shown = sorted(groups.items(), key=lambda kv: -kv[1]["files"])[:groups_limit]
+        for g, gs in shown:
+            out.append("  %-28s %4d files %7d chunks" % (g, gs["files"], gs["chunks"]))
+            if gs["samples"]:
+                out.append("     e.g. " + ", ".join(sorted(gs["samples"])[:4]))
+        tops = sorted(((t, len(ps)) for t, ps in topics.get(proj, {}).items() if ps),
+                      key=lambda kv: -kv[1])[:6]
+        if tops:
+            out.append("  topics: " + " · ".join("%s %d" % (t, n) for t, n in tops))
+        if len(groups) > len(shown):
+            out.append("  … 另有 %d 组" % (len(groups) - len(shown)))
+    out.append("\n（完整文件清单：kb.py list [--project <name>]）")
+    return "\n".join(out)
+
+
+def cmd_overview(a):
+    print(overview_text(a.project, a.max_groups))
+
+
+def cmd_drop(a):
+    c = db()
+    ids = [r[0] for r in c.execute("SELECT id FROM docs WHERE project=?", (a.project,)).fetchall()]
+    for i in ids:
+        c.execute("DELETE FROM docs_fts WHERE rowid=?", (i,))
+    c.execute("DELETE FROM docs WHERE project=?", (a.project,))
+    c.commit()
+    print("dropped project %s: %d chunks" % (a.project, len(ids)))
+
+
+def cmd_rm(a):
+    """按文件路径删除索引块（含 FTS 与向量），用于沉淀纠错/撤回。"""
+    c = db()
+    target = os.path.abspath(a.path)
+    ids = [r[0] for r in c.execute(
+        "SELECT id FROM docs WHERE path=? OR path=?", (a.path, target)).fetchall()]
+    if not ids:
+        c.close()
+        print("not indexed: %s" % a.path)
+        return
+    for i in ids:
+        c.execute("DELETE FROM docs_fts WHERE rowid=?", (i,))
+    c.execute("DELETE FROM docs WHERE path=? OR path=?", (a.path, target))
+    # 向量表可能还没建（没跑过 embed），且 SQLite 变量有上限，分批删
+    try:
+        for i in range(0, len(ids), 500):
+            batch = ids[i:i + 500]
+            c.execute("DELETE FROM vecs WHERE id IN (%s)" % ",".join("?" * len(batch)), batch)
+        c.execute("UPDATE embed_meta SET count=(SELECT COUNT(*) FROM vecs) WHERE id=1")
+    except sqlite3.Error:
+        pass
+    c.commit()
+    c.close()
+    print("removed: %d chunks from %s" % (len(ids), target))
+
+
+def cmd_sync(a):
+    """扫描 inbox 下各项目目录，按目录名作为分区入库；跳过 _ 开头的目录。"""
+    if not os.path.isdir(INBOX_DIR):
+        print("inbox 不存在：%s" % INBOX_DIR)
+        return
+    projects = 0
+    for name in sorted(os.listdir(INBOX_DIR)):
+        d = os.path.join(INBOX_DIR, name)
+        if not os.path.isdir(d) or name.startswith("_") or name.startswith("."):
+            continue
+        print("[%s] %s" % (name, d))
+
+        class NS:
+            pass
+        ns = NS()
+        ns.project = name
+        ns.paths = [d]
+        cmd_add(ns)
+        projects += 1
+    if projects == 0:
+        print("inbox 里没有可入库的项目目录（_ 开头会跳过）")
+
+
+def deposit_note(project, title, content, allow_new=False):
+    """把一篇可复用笔记写进 inbox/<project>/ 并立即入库（含向量）；返回 (path, chunks, vecs, warn)。"""
+    c = db()
+    projs = [r[0] for r in c.execute("SELECT DISTINCT project FROM docs").fetchall()]
+    if project not in projs:
+        if not allow_new:
+            c.close()
+            raise ValueError("未知项目：%s（可选：%s）" % (project, ", ".join(sorted(projs))))
+        if not re.match(r"^[A-Za-z0-9_\u4e00-\u9fff-]{1,32}$", project) or project.startswith(("_", ".")):
+            c.close()
+            raise ValueError("非法项目名：%s" % project)
+    raw = (content or "").strip()
+    if not raw:
+        c.close()
+        raise ValueError("content 为空")
+    d = os.path.join(INBOX_DIR, project)
+    os.makedirs(d, exist_ok=True)
+    date = time.strftime("%Y-%m-%d")
+    slug = re.sub(r"[^\w\u4e00-\u9fff-]+", "-", (title or "note").strip()).strip("-")[:48] or "note"
+    fp = os.path.join(d, "%s-%s.md" % (date, slug))
+    n = 2
+    while os.path.exists(fp):
+        fp = os.path.join(d, "%s-%s-%d.md" % (date, slug, n))
+        n += 1
+    lines = raw.count("\n") + 1
+    nbytes = len(raw.encode("utf-8"))
+    warn = ""
+    if lines > 120 or nbytes > 6000:
+        warn = ("note is %d lines / %.1fKB (soft limit 120 lines / 6KB); "
+                "split into 2 shorter notes and deposit separately" % (lines, nbytes / 1024.0))
+    with open(fp, "w", encoding="utf-8") as f:
+        f.write(raw + "\n")
+    h = hashlib.sha1(raw.encode("utf-8", "ignore")).hexdigest()
+    chunks = split_chunks(raw)
+    if not chunks:
+        os.remove(fp)
+        c.close()
+        raise ValueError("content 太短或没有可检索的段落（至少写几行正文再 deposit）")
+    now = time.time()
+    ids = []
+    for i, (t, b) in enumerate(chunks):
+        cur = c.execute("""INSERT INTO docs(project,path,chunk_no,title,body,fhash,mtime,added)
+                           VALUES(?,?,?,?,?,?,?,?)""",
+                        (project, fp, i, t, b, h, os.path.getmtime(fp), now))
+        ids.append(cur.lastrowid)
+        c.execute("INSERT INTO docs_fts(rowid,title,body) VALUES(?,?,?)", (cur.lastrowid, t, b))
+    c.commit()
+    vec_n = 0
+    try:
+        ok, _why = _semantic_available()
+        if ok and ids:
+            c.execute("CREATE TABLE IF NOT EXISTS vecs(id INTEGER PRIMARY KEY, v BLOB NOT NULL)")
+            ok_meta, _why_meta, _fp = _ensure_embed_meta(c)
+            if ok_meta:
+                vecs = _encode([b for _t, b in chunks], batch=32)
+                c.executemany("INSERT OR REPLACE INTO vecs(id, v) VALUES(?, ?)",
+                              [(ids[j], vecs[j].tobytes()) for j in range(len(ids))])
+                c.execute("UPDATE embed_meta SET count=(SELECT COUNT(*) FROM vecs) WHERE id=1")
+                c.commit()
+                vec_n = len(ids)
+    except Exception:
+        try:
+            c.rollback()
+        except Exception:
+            pass
+    c.close()
+    try:
+        _auto_backup_if_stale()
+    except Exception:
+        pass
+    return fp, len(chunks), vec_n, warn
+
+
+def cmd_rebuild(a):
+    c = db()
+    c.execute("DELETE FROM docs_fts")
+    rows = c.execute("SELECT id,title,body FROM docs").fetchall()
+    for i, t, b in rows:
+        c.execute("INSERT INTO docs_fts(rowid,title,body) VALUES(?,?,?)", (i, t, b))
+    c.commit()
+    print("fts rebuilt: %d chunks" % len(rows))
+
+
+# ---------------- backup / restore ----------------
+BACKUP_DIR = os.path.join(AI_KB_HOME, "backup")
+MIRROR_DIR = (os.environ.get("AI_KB_MIRROR") or "").strip()   # 可选的异盘镜像，默认关闭
+_keep_raw = (os.environ.get("AI_KB_KEEP") or "").strip()
+KEEP = int(_keep_raw) if _keep_raw.isdigit() else 4
+
+
+def _sha256(path):
+    h = hashlib.sha256()
+    with open(path, "rb") as f:
+        for blk in iter(lambda: f.read(8 << 20), b""):
+            h.update(blk)
+    return h.hexdigest()
+
+
+def _db_signature():
+    """库内容指纹：块数 + 文件字节数，用来判断自上次备份后有没有变化。"""
+    try:
+        c = sqlite3.connect(DB_PATH, timeout=10)
+        n = c.execute("SELECT COUNT(*) FROM docs").fetchone()[0]
+        c.close()
+        return n, os.path.getsize(DB_PATH)
+    except Exception:
+        return None, None
+
+
+def _manifest_last():
+    mf = os.path.join(BACKUP_DIR, "manifest.jsonl")
+    if not os.path.exists(mf):
+        return None
+    last = None
+    for line in open(mf, encoding="utf-8"):
+        try:
+            last = json.loads(line)
+        except Exception:
+            pass
+    return last
+
+
+def _manifest_lookup(name):
+    mf = os.path.join(BACKUP_DIR, "manifest.jsonl")
+    if not os.path.exists(mf):
+        return None
+    for line in open(mf, encoding="utf-8"):
+        try:
+            rec = json.loads(line)
+        except Exception:
+            continue
+        if rec.get("file") == name:
+            return rec.get("sha256")
+    return None
+
+
+def _backup_files(d=BACKUP_DIR):
+    """列出真正可用的备份：排除临时文件（.tmp / _pre / _restore_tmp）。"""
+    if not os.path.isdir(d):
+        return []
+    out = []
+    for f in os.listdir(d):
+        if not f.startswith("kb-"):
+            continue
+        if ".tmp" in f or f.startswith("kb-pre-restore-") and False:
+            continue
+        if f.endswith(".db.gz") or f.endswith(".db"):
+            out.append(f)
+    return sorted(out, key=lambda f: os.path.getmtime(os.path.join(d, f)), reverse=True)
+
+
+_BACKUP_LOCK = os.path.join(AI_KB_HOME, "backup", ".backup.lock")
+
+
+def _acquire_backup_lock():
+    """跨进程互斥：拿不到锁说明另一个进程正在备份，直接放弃。"""
+    os.makedirs(BACKUP_DIR, exist_ok=True)
+    for _ in range(2):
+        try:
+            fd = os.open(_BACKUP_LOCK, os.O_CREAT | os.O_EXCL | os.O_WRONLY)
+            os.write(fd, str(os.getpid()).encode())
+            os.close(fd)
+            return True
+        except FileExistsError:
+            try:  # 陈旧锁（>10 分钟）认为失效
+                if time.time() - os.path.getmtime(_BACKUP_LOCK) > 180:
+                    os.remove(_BACKUP_LOCK)
+                    continue
+            except OSError:
+                pass
+            return False
+        except OSError:
+            return False
+    return False
+
+
+def _release_backup_lock():
+    try:
+        os.remove(_BACKUP_LOCK)
+    except OSError:
+        pass
+
+
+def cmd_backup(a):
+    force = getattr(a, "force", False)
+    quiet = getattr(a, "quiet", False)
+
+    def say(*args):
+        if not quiet:
+            print(*args)
+
+    if not os.path.exists(DB_PATH):
+        say("no database at %s" % DB_PATH)
+        return
+
+    # 清理上次被中断留下的临时文件（>1 小时）
+    try:
+        for f in os.listdir(BACKUP_DIR):
+            if ".tmp" in f:
+                p = os.path.join(BACKUP_DIR, f)
+                if time.time() - os.path.getmtime(p) > 3600:
+                    os.remove(p)
+                    say("cleaned stale temp: %s" % f)
+    except OSError:
+        pass
+
+    if not _acquire_backup_lock():
+        say("another backup is running — skipped")
+        return
+    try:
+        _do_backup(force, say)
+    finally:
+        _release_backup_lock()
+
+
+def _do_backup(force, say):
+
+    # 0) 变化检测：内容和上次备份完全一致就跳过
+    if not force:
+        last = _manifest_last()
+        if last:
+            cur_n, cur_sz = _db_signature()
+            if cur_n == last.get("docs") and cur_sz == last.get("raw_size"):
+                say("unchanged since %s — skipped" % last.get("file"))
+                return
+
+    # 1) 完整性检查（坏库不能备份成"好的"）
+    c = sqlite3.connect(DB_PATH, timeout=30)
+    try:
+        ok = c.execute("PRAGMA integrity_check").fetchone()[0]
+    except sqlite3.Error as e:
+        ok = "error: %r" % (e,)
+    if ok != "ok":
+        say("integrity_check FAILED (%s) — aborting backup" % ok)
+        c.close()
+        return
+    # 2) checkpoint 把 WAL 合并回主库
+    try:
+        c.execute("PRAGMA wal_checkpoint(TRUNCATE)")
+    except sqlite3.Error:
+        pass
+    n_docs = c.execute("SELECT COUNT(*) FROM docs").fetchone()[0]
+    c.close()
+    raw_size = os.path.getsize(DB_PATH)
+
+    # 3) 复制 + gzip 压缩（level 1，速度快，体积约降 60%）
+    os.makedirs(BACKUP_DIR, exist_ok=True)
+    stamp = time.strftime("%Y%m%d-%H%M%S")
+    tmp_raw = os.path.join(BACKUP_DIR, "kb-%s-%d.tmp.db" % (stamp, os.getpid()))
+    dst = os.path.join(BACKUP_DIR, "kb-%s.db.gz" % stamp)
+    shutil.copy2(DB_PATH, tmp_raw)
+    tmp_gz = dst + ".tmp"
+    with open(tmp_raw, "rb") as fi, gzip.open(tmp_gz, "wb", compresslevel=1) as fo:
+        shutil.copyfileobj(fi, fo, 8 << 20)
+    os.remove(tmp_raw)
+    os.replace(tmp_gz, dst)   # 原子替换：中断时不会留下"看起来完整"的半成品
+    digest = _sha256(dst)
+    gz_size = os.path.getsize(dst)
+    with open(os.path.join(BACKUP_DIR, "manifest.jsonl"), "a", encoding="utf-8") as f:
+        f.write(json.dumps({"file": os.path.basename(dst), "sha256": digest, "docs": n_docs,
+                            "size": gz_size, "raw_size": raw_size, "ts": stamp},
+                           ensure_ascii=False) + "\n")
+    say("backup -> %s  (%.1f MB compressed from %.1f MB, %d chunks)" % (
+        os.path.basename(dst), gz_size / 1048576, raw_size / 1048576, n_docs))
+
+    # 4) 异盘镜像（只有配置了 AI_KB_MIRROR 才做）
+    if MIRROR_DIR:
+        try:
+            os.makedirs(MIRROR_DIR, exist_ok=True)
+            shutil.copy2(dst, os.path.join(MIRROR_DIR, os.path.basename(dst)))
+            say("mirror -> %s" % MIRROR_DIR)
+        except Exception as e:
+            say("mirror failed (non-fatal): %r" % (e,))
+
+    # 5) 轮转：两个目录各保留最近 KEEP 份（pre-restore 快照不占名额，
+    #    它由 restore 自己维护"只留最新一份"）
+    for d in ([BACKUP_DIR] + ([MIRROR_DIR] if MIRROR_DIR else [])):
+        files = [f for f in _backup_files(d) if not f.startswith("kb-pre-restore-") and ".tmp" not in f]
+        for old in files[KEEP:]:
+            try:
+                os.remove(os.path.join(d, old))
+            except OSError:
+                pass
+
+
+def _auto_backup_if_stale(hours=24, quiet=True):
+    """距上次备份超过 N 小时、且库内容有变化时才备份。
+
+    在每次 MCP 调用时被触发（开销只是两次 stat），因此电脑关机后
+    重新开机第一次使用就会补一次备份，不依赖定时任务。
+    """
+    try:
+        files = _backup_files()
+        if files:
+            newest = max(os.path.getmtime(os.path.join(BACKUP_DIR, f)) for f in files)
+            if time.time() - newest < hours * 3600:
+                return
+        last = _manifest_last()
+        cur_n, cur_sz = _db_signature()
+        if last and cur_n == last.get("docs") and cur_sz == last.get("raw_size"):
+            return  # 没有任何变化，不必再备份一份
+        # 压缩 200MB+ 要十几秒，放到后台线程，避免阻塞 MCP 工具调用
+        import threading
+        threading.Thread(target=cmd_backup,
+                         args=(argparse.Namespace(force=False, quiet=True),),
+                         daemon=True).start()
+    except Exception as e:
+        if not quiet:
+            print("[auto-backup] skipped: %r" % (e,))
+
+
+def cmd_backups(a):
+    files = _backup_files()
+    if not files:
+        print("no backups yet")
+        return
+    print("%-26s %9s  %s" % ("file", "size", "mirror"))
+    total = 0
+    for f in files:
+        p = os.path.join(BACKUP_DIR, f)
+        sz = os.path.getsize(p) / 1048576
+        total += sz
+        mirrored = bool(MIRROR_DIR) and os.path.exists(os.path.join(MIRROR_DIR, f))
+        print("%-26s %7.1fMB  %s" % (f, sz, "yes" if mirrored else "-"))
+    print("-" * 44)
+    print("total: %.1f MB%s" % (total, (" (mirror: " + MIRROR_DIR + ")") if MIRROR_DIR else " (mirror disabled)"))
+    print("\nrestore: kb.py restore <file> [--from-mirror]")
+    print("target db:", DB_PATH)
+
+
+def _safe_backup_path(name, base):
+    """只允许 base 目录内的纯文件名，挡住 ../ 和绝对路径穿越。"""
+    if not name or name in (".", ".."):
+        return None
+    if any(ch in name for ch in ("/", "\\", ":", "\x00")):
+        return None
+    if name.startswith("."):
+        return None
+    base_abs = os.path.abspath(base)
+    p = os.path.abspath(os.path.join(base_abs, name))
+    if os.path.dirname(p) != base_abs:
+        return None
+    return p
+
+
+def cmd_restore(a):
+    if a.from_mirror and not MIRROR_DIR:
+        print("mirror is not configured (set AI_KB_MIRROR)")
+        return
+    src_dir = MIRROR_DIR if a.from_mirror else BACKUP_DIR
+    name = a.file
+
+    # 路径穿越防护：只接受备份目录内的纯文件名
+    if any(ch in name for ch in ("/", "\\", ":", "\x00")) or name.startswith("."):
+        print("invalid backup name (path separators or hidden name are not allowed): %r" % name)
+        return
+
+    # 补全扩展名
+    candidates = [name]
+    if not (name.endswith(".db") or name.endswith(".db.gz")):
+        candidates = [name + ".db.gz", name + ".db"]
+    src = None
+    for c in candidates:
+        p = _safe_backup_path(c, src_dir)
+        if p and os.path.exists(p):
+            src, name = p, c
+            break
+    if not src:
+        print("not found in %s: %s" % (src_dir, name))
+        return
+
+    # 必须在 manifest 里登记过（安全默认：拒绝来路不明的文件）
+    expect = _manifest_lookup(name)
+    if not expect:
+        print("refusing: %s has no manifest entry (untrusted file)" % name)
+        return
+    got = _sha256(src)
+    if got != expect:
+        print("SHA256 MISMATCH — refusing to restore\n  expect %s\n  got    %s" % (expect, got))
+        return
+    print("sha256 verified")
+
+    # 解压到临时文件（损坏的 gz 会在这里被捕获，不会碰当前库）
+    tmp = None
+    if src.endswith(".gz"):
+        tmp = os.path.join(BACKUP_DIR, "_restore_tmp.db")
+        try:
+            with gzip.open(src, "rb") as fi, open(tmp, "wb") as fo:
+                shutil.copyfileobj(fi, fo, 8 << 20)
+            # 解压后要确认是有效 sqlite
+            chk = sqlite3.connect(tmp, timeout=10)
+            ok = chk.execute("PRAGMA integrity_check").fetchone()[0]
+            chk.close()
+            if ok != "ok":
+                print("restored payload failed integrity_check (%s) — aborted" % ok)
+                os.remove(tmp)
+                return
+        except Exception as e:
+            print("cannot decompress %s: %r — aborted (current db untouched)" % (name, e))
+            if tmp and os.path.exists(tmp):
+                try:
+                    os.remove(tmp)
+                except OSError:
+                    pass
+            return
+        payload = tmp
+    else:
+        try:
+            chk = sqlite3.connect(src, timeout=10)
+            ok = chk.execute("PRAGMA integrity_check").fetchone()[0]
+            chk.close()
+            if ok != "ok":
+                print("source failed integrity_check (%s) — aborted" % ok)
+                return
+        except Exception as e:
+            print("cannot open %s: %r — aborted" % (name, e))
+            return
+        payload = src
+
+    # 先给当前库留快照（压缩，只留最新一份）
+    if os.path.exists(DB_PATH):
+        os.makedirs(BACKUP_DIR, exist_ok=True)
+        for old in os.listdir(BACKUP_DIR):
+            if old.startswith("kb-pre-restore-"):
+                try:
+                    os.remove(os.path.join(BACKUP_DIR, old))
+                except OSError:
+                    pass
+        pre_tmp = os.path.join(BACKUP_DIR, "_pre.tmp")
+        pre = os.path.join(BACKUP_DIR, "kb-pre-restore-%s.db.gz" % time.strftime("%Y%m%d-%H%M%S"))
+        shutil.copy2(DB_PATH, pre_tmp)
+        with open(pre_tmp, "rb") as fi, gzip.open(pre, "wb", compresslevel=1) as fo:
+            shutil.copyfileobj(fi, fo, 8 << 20)
+        os.remove(pre_tmp)
+        print("current db saved as %s (%.1f MB)" % (os.path.basename(pre),
+                                                    os.path.getsize(pre) / 1048576))
+
+    # 覆盖（连带清掉 wal/shm，避免旧 WAL 套新库）
+    for suffix in ("-wal", "-shm"):
+        p = DB_PATH + suffix
+        if os.path.exists(p):
+            os.remove(p)
+    shutil.copy2(payload, DB_PATH)
+    if tmp and os.path.exists(tmp):
+        os.remove(tmp)
+    n = sqlite3.connect(DB_PATH).execute("SELECT COUNT(*) FROM docs").fetchone()[0]
+    print("restored %s -> %s (%d chunks)" % (name, DB_PATH, n))
+
+
+def cmd_doctor(a):
+    """环境与版本自检：Python / SQLite / 库 / 备份 / 锁 / plugin 配置。"""
+    ok = True
+
+    def line(label, value, good=None):
+        nonlocal ok
+        mark = ""
+        if good is True:
+            mark = "  [ok]"
+        elif good is False:
+            mark = "  [WARN]"
+            ok = False
+        print("  %-22s %s%s" % (label, value, mark))
+
+    print("=" * 66)
+    print("ai-kb doctor — 环境与版本自检")
+    print("=" * 66)
+    line("python", "%s (%s)" % (sys.version.split()[0], sys.executable))
+    line("python >= 3.8", "yes" if sys.version_info >= (3, 8) else "no", sys.version_info >= (3, 8))
+
+    ver = sqlite3.sqlite_version
+    parts = tuple(int(x) for x in ver.split(".")[:3])
+    line("sqlite3", ver, parts >= (3, 24, 0))
+    c = sqlite3.connect(":memory:")
+    opts = [r[0] for r in c.execute("PRAGMA compile_options")]
+    has_fts5 = "ENABLE_FTS5" in opts
+    line("FTS5 available", "yes" if has_fts5 else "no (optional; LIKE search still works)", None)
+    c.close()
+
+    if os.path.exists(DB_PATH):
+        size = os.path.getsize(DB_PATH) / 1048576
+        try:
+            d = sqlite3.connect(DB_PATH, timeout=10)
+            n_docs = d.execute("SELECT COUNT(*) FROM docs").fetchone()[0]
+            n_files = d.execute("SELECT COUNT(DISTINCT path) FROM docs").fetchone()[0]
+            integrity = d.execute("PRAGMA integrity_check").fetchone()[0]
+            jm = d.execute("PRAGMA journal_mode").fetchone()[0]
+            d.close()
+            line("kb.db", "%.1f MB" % size)
+            line("docs / files", "%d / %d" % (n_docs, n_files), n_docs > 0)
+            line("integrity", integrity, integrity == "ok")
+            line("journal_mode", jm)
+        except Exception as e:
+            line("kb.db readable", repr(e)[:60], False)
+    else:
+        line("kb.db", "MISSING — run: kb.py restore <backup>", False)
+
+    files = _backup_files()
+    real = [f for f in files if not f.startswith("kb-pre-restore-")]
+    if files:
+        newest = files[0]
+        age_h = (time.time() - os.path.getmtime(os.path.join(BACKUP_DIR, newest))) / 3600
+        line("backups", "%d 正式 + %d 快照，最新 %.1fh 前" % (len(real), len(files) - len(real), age_h),
+             len(real) <= KEEP)
+        if MIRROR_DIR:
+            mirror = os.path.isdir(MIRROR_DIR) and any(f in os.listdir(MIRROR_DIR) for f in files)
+            line("mirror", "ok" if mirror else "missing", mirror)
+        else:
+            line("mirror", "disabled", True)
+    else:
+        line("backups", "NONE — run: kb.py backup", False)
+
+    lock = os.path.join(BACKUP_DIR, ".backup.lock")
+    if os.path.exists(lock):
+        age = time.time() - os.path.getmtime(lock)
+        line("backup lock", "present, %.0fs old" % age, age > 180)
+    else:
+        line("backup lock", "none", True)
+
+    plugin_cfg = os.environ.get("AI_KB_PLUGIN_CFG", "")
+    if plugin_cfg and os.path.exists(plugin_cfg):
+        txt = open(plugin_cfg, encoding="utf-8").read()
+        uses_launcher = "launch.cmd" in txt
+        line("plugin uses launcher", "yes" if uses_launcher else "no (hard-coded path!)", uses_launcher)
+    else:
+        line("plugin config", "not configured (set AI_KB_PLUGIN_CFG to check)", None)
+    if os.name == "nt":
+        lp = os.path.join(AI_KB_HOME, "launch.cmd")
+        has_lp = os.path.exists(lp)
+        line("launcher exists", "yes" if has_lp else "no (optional; run kb_mcp.py directly)", None)
+    else:
+        line("launcher", "not needed on this platform", None)
+
+    print("-" * 66)
+    print("RESULT:", "HEALTHY" if ok else "ISSUES FOUND")
+    return 0 if ok else 1
+
+
+def cmd_init(a):
+    """初始化数据目录与空库（首次使用）。"""
+    os.makedirs(AI_KB_HOME, exist_ok=True)
+    c = db()
+    n = c.execute("SELECT COUNT(*) FROM docs").fetchone()[0]
+    c.close()
+    print("AI_KB_HOME: %s" % AI_KB_HOME)
+    print("database  : %s (%d chunks)" % (DB_PATH, n))
+    print("backup dir: %s" % BACKUP_DIR)
+    print("mirror    : %s" % (MIRROR_DIR or "(disabled; set AI_KB_MIRROR to enable)"))
+    print("\nready. add content with:  kb.py add <project> <path...>")
+
+
+
+# ---------------- 语义检索（可选依赖） ----------------
+# 需要 onnxruntime + tokenizers + numpy，以及一个 BGE 中文 embedding 模型（ONNX）。
+# 缺任何一项时自动回退关键词检索，不影响主功能。
+EMBED_DIR = os.environ.get("AI_KB_EMBED_MODEL") or os.path.join(AI_KB_HOME, "models", "bge-small-zh-v1.5")
+EMBED_DIM = 512
+_EMBED_CACHE = {}
+
+
+def _semantic_available():
+    model = os.path.join(EMBED_DIR, "model.onnx")
+    tok = os.path.join(EMBED_DIR, "tokenizer.json")
+    if not os.path.exists(model):
+        return False, "模型文件不存在：%s" % model
+    if not os.path.exists(tok):
+        return False, "tokenizer 不存在：%s" % tok
+    try:
+        import numpy  # noqa: F401
+        import onnxruntime  # noqa: F401
+        from tokenizers import Tokenizer  # noqa: F401
+    except ImportError as e:
+        return False, "缺少依赖（pip install onnxruntime tokenizers）：%r" % (e,)
+    return True, "ok"
+
+
+def _embedder():
+    if "tok" in _EMBED_CACHE:
+        return _EMBED_CACHE["tok"], _EMBED_CACHE["sess"], _EMBED_CACHE["names"]
+    import onnxruntime as ort
+    from tokenizers import Tokenizer
+    tok = Tokenizer.from_file(os.path.join(EMBED_DIR, "tokenizer.json"))
+    sess = ort.InferenceSession(os.path.join(EMBED_DIR, "model.onnx"), providers=["CPUExecutionProvider"])
+    names = {i.name for i in sess.get_inputs()}
+    _EMBED_CACHE.update({"tok": tok, "sess": sess, "names": names})
+    return tok, sess, names
+
+
+def _encode(texts, batch=32):
+    """批量编码为 L2 归一化的 float32 向量。"""
+    import numpy as np
+    tok, sess, names = _embedder()
+    out = []
+    for i in range(0, len(texts), batch):
+        # BGE 位置编码上限 512，中文按字切，留出 [CLS]/[SEP] 的余量
+        chunk = [t[:480] for t in texts[i:i + batch]]
+        encs = tok.encode_batch(chunk)
+        maxlen = max(len(e.ids) for e in encs)
+        ids = np.zeros((len(encs), maxlen), dtype=np.int64)
+        mask = np.zeros((len(encs), maxlen), dtype=np.int64)
+        for j, e in enumerate(encs):
+            ids[j, :len(e.ids)] = e.ids
+            mask[j, :len(e.ids)] = 1
+        feed = {}
+        if "input_ids" in names:
+            feed["input_ids"] = ids
+        if "attention_mask" in names:
+            feed["attention_mask"] = mask
+        if "token_type_ids" in names:
+            feed["token_type_ids"] = np.zeros((len(encs), maxlen), dtype=np.int64)
+        last = sess.run(None, feed)[0]
+        m = mask[..., None].astype(np.float32)
+        emb = (last * m).sum(axis=1) / np.clip(m.sum(axis=1), 1e-9, None)
+        emb = emb / np.clip(np.linalg.norm(emb, axis=1, keepdims=True), 1e-9, None)
+        out.append(emb.astype(np.float32))
+    return np.vstack(out) if out else np.zeros((0, EMBED_DIM), dtype=np.float32)
+
+
+
+
+def _model_fingerprint():
+    """当前 embedding 模型的指纹：名称、sha256、大小、mtime、维度。"""
+    import hashlib
+    mp = os.path.join(EMBED_DIR, "model.onnx")
+    if not os.path.exists(mp):
+        return None
+    st = os.stat(mp)
+    h = hashlib.sha256()
+    with open(mp, "rb") as f:
+        for blk in iter(lambda: f.read(8 << 20), b""):
+            h.update(blk)
+    return {
+        "name": os.path.basename(os.path.normpath(EMBED_DIR)),
+        "sha256": h.hexdigest(),
+        "size": st.st_size,
+        "mtime": int(st.st_mtime),
+        "dim": EMBED_DIM,
+    }
+
+
+# ---------------- 向量缓存（进程内，避免每次查询重读 121MB） ----------------
+_VEC_CACHE = {"sig": None, "ids": None, "mat": None}
+
+
+def _vec_signature(c):
+    """向量表签名：行数 + 最大 id。任一变化即缓存失效。"""
+    try:
+        n = c.execute("SELECT COUNT(*) FROM vecs").fetchone()[0]
+        mx = c.execute("SELECT MAX(id) FROM vecs").fetchone()[0] or 0
+    except sqlite3.Error:
+        return None
+    return (n, mx)
+
+
+def _load_vectors(c):
+    """把整张 vecs 表读成 (ids, mat) 并缓存。mat 形状 (N, dim) float32。"""
+    import numpy as np
+    sig = _vec_signature(c)
+    if sig is None:
+        return None, None
+    if _VEC_CACHE["sig"] == sig and _VEC_CACHE["mat"] is not None:
+        return _VEC_CACHE["ids"], _VEC_CACHE["mat"]
+    rows = c.execute("SELECT id, v FROM vecs").fetchall()
+    if not rows:
+        return None, None
+    ids = np.fromiter((r[0] for r in rows), dtype=np.int64, count=len(rows))
+    mat = np.vstack([np.frombuffer(r[1], dtype=np.float32) for r in rows]).astype(np.float32)
+    _VEC_CACHE.update({"sig": sig, "ids": ids, "mat": mat})
+    return ids, mat
+
+
+def _ensure_embed_meta(c, rebuild_if_changed=False):
+    """校验/写入索引元数据。返回 (ok, reason, info)。
+
+    三条绑定关系，任一变化都必须重建向量：
+    - 嵌入模型（sha256 / 维度）：换了模型等于换了向量空间；
+    - 分块参数（chunk / overlap）：切块边界变了，旧向量对应的是旧块；
+    - 向量维度：不同维度无法比较。
+
+    rebuild_if_changed=True 时才清空旧向量（仅 kb.py embed 调用）；
+    查询路径传 False，只会阻断、不会破坏数据。
+    """
+    c.execute("""CREATE TABLE IF NOT EXISTS embed_meta(
+        id INTEGER PRIMARY KEY CHECK (id = 1),
+        name TEXT, sha256 TEXT, dim INTEGER, count INTEGER,
+        size INTEGER, mtime INTEGER, created_at TEXT,
+        chunk_size INTEGER, overlap INTEGER)""")
+    # 旧表迁移：补列，并用当前参数回填（假定旧索引按当前参数切的）
+    cols = {r[1] for r in c.execute("PRAGMA table_info(embed_meta)")}
+    if "chunk_size" not in cols:
+        c.execute("ALTER TABLE embed_meta ADD COLUMN chunk_size INTEGER")
+    if "overlap" not in cols:
+        c.execute("ALTER TABLE embed_meta ADD COLUMN overlap INTEGER")
+    c.execute("UPDATE embed_meta SET chunk_size=COALESCE(chunk_size, ?), overlap=COALESCE(overlap, ?) "
+              "WHERE id = 1", (CHUNK, OVERLAP))
+    c.commit()
+
+    row = c.execute("SELECT name, sha256, dim, count, size, mtime, chunk_size, overlap "
+                    "FROM embed_meta WHERE id = 1").fetchone()
+    fp = _model_fingerprint()
+    if fp is None:
+        return False, "embedding 模型不存在：%s" % os.path.join(EMBED_DIR, "model.onnx"), None
+
+    def _insert(count):
+        c.execute("INSERT OR REPLACE INTO embed_meta"
+                  "(id,name,sha256,dim,count,size,mtime,created_at,chunk_size,overlap) "
+                  "VALUES(1,?,?,?,?,?,?,?,?,?)",
+                  (fp["name"], fp["sha256"], fp["dim"], count, fp["size"], fp["mtime"],
+                   time.strftime("%Y-%m-%d %H:%M:%S"), CHUNK, OVERLAP))
+
+    if row is None:
+        n_existing = c.execute("SELECT COUNT(*) FROM vecs").fetchone()[0]
+        if n_existing > 0:
+            # 有向量但没元数据：补写元数据、假定由当前模型/当前参数生成，绝不清空
+            _insert(n_existing)
+            c.commit()
+            return True, "metadata backfilled for %d existing vectors" % n_existing, fp
+        if rebuild_if_changed:
+            _insert(0)
+            c.commit()
+            return True, "metadata initialised (empty index)", fp
+        return False, "索引元数据缺失（先运行 kb.py embed）", fp
+
+    idx_name, idx_sha, idx_dim, idx_count, idx_size, idx_mtime, idx_chunk, idx_overlap = row
+
+    # A) 维度不一致：直接阻断
+    if idx_dim != fp["dim"]:
+        return False, ("维度不匹配：索引 %s 维，当前模型 %s 维。旧向量全部失效，必须重建。"
+                       % (idx_dim, fp["dim"])), fp
+
+    # B) 分块参数变更：切块边界变了，旧向量对应旧块
+    if idx_chunk != CHUNK or idx_overlap != OVERLAP:
+        if rebuild_if_changed:
+            c.execute("DELETE FROM vecs")
+            _insert(0)
+            c.commit()
+            return True, ("分块参数变更（chunk %s→%s / overlap %s→%s），旧向量已清空，需要重新 embed"
+                          % (idx_chunk, CHUNK, idx_overlap, OVERLAP)), fp
+        return False, ("分块参数已变更：索引按 chunk=%s/overlap=%s 建立，当前 chunk=%s/overlap=%s。"
+                       "切块边界变了，旧向量与新块不对应，必须重建。"
+                       % (idx_chunk, idx_overlap, CHUNK, OVERLAP)), fp
+
+    # C) 模型指纹变化（size/mtime 变了才算 sha256，避免每次读 90MB）
+    if idx_size != fp["size"] or idx_mtime != fp["mtime"]:
+        if idx_sha != fp["sha256"]:
+            if rebuild_if_changed:
+                c.execute("DELETE FROM vecs")
+                _insert(0)
+                c.commit()
+                return True, "模型已变更，旧向量已清空，需要重新 embed", fp
+            return False, ("模型已变更：索引记录 %s…（%s），当前 %s…（%s）。向量空间不同，旧索引失效，必须重建。"
+                           % (str(idx_sha)[:12], idx_name, fp["sha256"][:12], fp["name"])), fp
+        # sha 相同、只是 mtime 变了：更新元数据即可
+        c.execute("UPDATE embed_meta SET size=?, mtime=? WHERE id=1", (fp["size"], fp["mtime"]))
+        c.commit()
+    return True, "ok", fp
+
+
+
+
+_NOISE_FILES = {
+    "tag_categories.json", "character_official_data.json", "nsfw_db.json",
+    "prompt_library.json", "sfw_scenes.json", "nsfw_codex.json",
+}
+_DOC_HINTS = ("handoff", "readme", "skill", "guide", "提示词", "配方", "指南", "清单", "说明", "手册", "教程")
+
+
+def _path_weight(path):
+    """检索降噪：纯数据/画廊文件降权，教程/交接/清单类升权。
+
+    只影响排序权重，不删任何内容；权重范围 0.5–1.2。
+    """
+    p = (path or "").lower().replace("\\", "/")
+    base = p.rsplit("/", 1)[-1]
+    if base in _NOISE_FILES:
+        return 0.55
+    if base.endswith(".html") and "gallery" in base:
+        return 0.5
+    if any(k in p for k in _DOC_HINTS):
+        return 1.2
+    if base.endswith(".html"):
+        return 0.8
+    return 1.0
+
+
+_HISTORY_WORDS = ("之前", "上次", "以前", "做过", "历史", "当时", "原来")
+
+
+def _intent_weight(query, path):
+    """历史意图：问“之前/上次/做过”时，优先 handoff/记录类文件。"""
+    q = query or ""
+    p = (path or "").lower()
+    if any(w in q for w in _HISTORY_WORDS) and any(
+            k in p for k in ("handoff", "记录", "历史", "history", "日志")):
+        return 1.25
+    return 1.0
+
+
+def _entity_bonus(words, path, title):
+    """ASCII 实体（插件名/模型名/LoRA 名）出现在文件名或标题里时加分。"""
+    hay = (os.path.basename(path or "") + " " + (title or "")).lower()
+    bonus = 0.0
+    for w in words:
+        wl = w.lower()
+        if len(wl) >= 4 and all(ord(c) < 128 for c in wl) and wl in hay:
+            bonus += 1.5
+    return bonus
+
+
+def _keyword_rows_for_hybrid(query, project, limit=60):
+    """关键词检索的候选（内部用，与 cmd_search 同逻辑但不打印）。"""
+    c = db()
+    words = [w for w in re.split(r"\s+", (query or "").strip()) if w][:20]
+    if not words:
+        c.close()
+        return []
+    proj_where, proj_params = "", []
+    if project:
+        parts = [p for p in project.split(",") if p]
+        proj_where = " AND d.project IN (%s)" % ",".join("?" * len(parts))
+        proj_params = parts
+    conds, params = [], []
+    for w in words:
+        conds.append("(d.body LIKE ? ESCAPE '\\' OR d.title LIKE ? ESCAPE '\\')")
+        params += ["%" + _esc_like(w) + "%", "%" + _esc_like(w) + "%"]
+    sql = ("SELECT d.id, d.project, d.path, d.title, d.body FROM docs d WHERE (" + " OR ".join(conds) + ")" +
+           proj_where + " LIMIT " + str(int(limit)))
+    rows = c.execute(sql, params + proj_params).fetchall()
+    c.close()
+
+    q_low = (query or "").lower().strip()
+
+    def score(r):
+        body, title = r[4], r[3] or ""
+        hit = sum(1 for w in words if w in body or w in title)
+        exact = 1.0 if q_low and (q_low in body.lower() or q_low in title.lower()) else 0.0
+        bonus = _path_weight(r[2]) - 1.0
+        return (-(hit + 3.0 * exact + 2.0 * bonus + _entity_bonus(words, r[2], title)), len(body))
+
+    return sorted(rows, key=score)
+
+
+def _semantic_ranked(query, project, limit=60):
+    """语义候选（给 hybrid 用），返回 [(id, project, path, title, body, cos)]。
+
+    与 _semantic_rows 共用进程内向���缓存，避免每次查询重读 121MB。
+    """
+    import numpy as np
+    ok, why = _semantic_available()
+    if not ok:
+        return []
+    c = db()
+    ok_meta, why_meta, _fp = _ensure_embed_meta(c, rebuild_if_changed=False)
+    if not ok_meta:
+        c.close()
+        print("语义检索已阻断：%s" % why_meta)
+        return []
+    ids, mat = _load_vectors(c)
+    if ids is None or mat is None:
+        c.close()
+        return []
+    qv = _encode([query])[0].astype(np.float32)
+    if mat.shape[1] != qv.shape[0]:
+        c.close()
+        return []
+    sims = mat @ qv
+    take = max(int(limit) * 2, 60)
+    top_idx = np.argsort(-sims)[:take]
+    top_ids = [int(ids[i]) for i in top_idx]
+    if not top_ids:
+        c.close()
+        return []
+    ph = ",".join("?" * len(top_ids))
+    proj_where, proj_params = "", []
+    if project:
+        parts = [p for p in project.split(",") if p]
+        proj_where = " AND project IN (%s)" % ",".join("?" * len(parts))
+        proj_params = parts
+    rows = c.execute(
+        "SELECT id, project, path, title, body FROM docs WHERE id IN (%s)%s" % (ph, proj_where),
+        top_ids + proj_params).fetchall()
+    c.close()
+    id2row = {r[0]: r for r in rows}
+    out = []
+    for idx in top_idx:
+        rid = int(ids[idx])
+        r = id2row.get(rid)
+        if r is not None:
+            out.append((r[0], r[1], r[2], r[3], r[4], float(sims[idx])))
+    return out[:limit]
+
+
+_df_cache = {}
+
+
+def _doc_freq(words):
+    """块级文档频率：一次全表扫描算出多个词各出现在多少块里。
+
+    供查询级权重路由用。词只出现在少数块 = 稀有词（标识符/专名），值得
+    提高关键词权重；词出现在上千块 = 高频泛词（LoRA/模型），提高权重只会
+    把噪声顶上来。
+    """
+    words = list(dict.fromkeys(w for w in (words or []) if w))
+    if not words:
+        return {}
+    out = {w: _df_cache[w] for w in words if w in _df_cache}
+    todo = [w for w in words if w not in _df_cache]
+    if todo:
+        exprs = ", ".join(
+            "SUM(CASE WHEN body LIKE ? ESCAPE '\\' OR title LIKE ? ESCAPE '\\' THEN 1 ELSE 0 END)"
+            for _ in todo)
+        params = []
+        for w in todo:
+            like = "%" + _esc_like(w) + "%"
+            params += [like, like]
+        c = db()
+        try:
+            row = c.execute("SELECT " + exprs + " FROM docs", params).fetchone()
+        finally:
+            c.close()
+        for w, n in zip(todo, row):
+            _df_cache[w] = int(n or 0)
+            out[w] = _df_cache[w]
+    return out
+
+
+def _adaptive_w_kw(query):
+    """查询级 df 路由：按查询词的文档频率决定关键词权重。
+
+    只用含 ASCII 字母的词判断词频：中文 token 的 df 不反映"标识符稀有度"，
+    而且中文虚词（"和/的区别"）词频极高，会把 df_max 拉爆导致路由失真；
+    实测纯中文口语查询对权重不敏感（w=0.3 与 1.0 完全同分）。
+
+    df_max < 1000 → 1.0（稀有标识符，关键词与语义等权）
+    df_max ≥ 1000 → 0.2（高频泛词，压低关键词）
+
+    为什么用二值而不是线性插值：排序是离散的，权重在 0.84→1.0 之间会让
+    fp8_scaled 这类查询整档换名次（nDCG 0.095→0.624），插值没有平滑效果，
+    反而丢收益。二值路由在评估集上 0.6554 vs 插值 0.6329。
+    依据见 tmp-router-compare.py / tmp-adaptive-eval.py。
+    """
+    toks = [w for w in re.split(r"\s+", (query or "").strip()) if w]
+    toks = [w for w in toks if any(ord(ch) < 128 and ch.isalpha() for ch in w)]
+    if not toks:
+        return 0.3
+    try:
+        df_max = max(_doc_freq(toks).values())
+    except sqlite3.Error:
+        return 0.3
+    return 1.0 if df_max < 1000 else 0.2
+
+
+def _rrf_merge(kw_rows, sem_rows, k=60, k_rrf=60, w_kw=None, w_sem=1.0,
+               kw_cap=20, query=None, w_exact=20.0):
+    """加权 Reciprocal Rank Fusion（带精确命中保护）。
+
+    两个实测约束：
+    - 等权时高频弱词会把强语义命中挤出 top-k → 语义权重高于关键词；
+    - 反过来，精确标识符（函数名/节点名/参数名，如 EmptySD3LatentImage）在
+      嵌入空间里并不突出，权重压低后会被语义候选整体挤掉 → 当某片段**完整
+      包含查询串**时，给它的关键词分乘 w_exact，保证精确匹配不被稀释。
+
+    w_kw 缺省时按查询词的 df 自适应（见 _adaptive_w_kw），不再全局固定 0.3。
+    """
+    if w_kw is None:
+        w_kw = _adaptive_w_kw(query)
+    q = (query or "").strip().lower()
+    scores = {}
+    info = {}
+    for rank, r in enumerate(kw_rows[:kw_cap], 1):
+        key = r[0]
+        bonus = w_exact if (q and q in (r[4] or "").lower()) else 1.0
+        scores[key] = scores.get(key, 0.0) + bonus * w_kw / (k_rrf + rank)
+        info.setdefault(key, (r[1], r[2], r[3], r[4]))
+    for rank, r in enumerate(sem_rows, 1):
+        key = r[0]
+        scores[key] = scores.get(key, 0.0) + w_sem / (k_rrf + rank)
+        if key not in info:
+            info[key] = (r[1], r[2], r[3], r[4])
+    if q:
+        rare_words = [w for w in q.split() if any(c.isascii() and c.isalpha() for c in w)]
+        if rare_words:
+            df = _doc_freq(rare_words)
+            for key, (proj, path, title, body) in info.items():
+                if _path_weight(path) < 1.15:
+                    continue
+                text = ((title or "") + " " + (body or "")).lower()
+                n = sum(1 for w in rare_words if w.lower() in text and df.get(w, 10 ** 9) < 60)
+                if n:
+                    scores[key] *= 1.6 if n == 1 else 2.2
+    merged = sorted(((key, val * _path_weight(info[key][1]) * _intent_weight(q, info[key][1]))
+                     for key, val in scores.items()),
+                    key=lambda x: x[1], reverse=True)
+    return [(key, val, info[key]) for key, val in merged[:k]]
+
+
+def cmd_embed(a):
+    """为库里所有还没有向量的块生成 embedding。"""
+    ok, why = _semantic_available()
+    if not ok:
+        print("语义检索不可用：%s" % why)
+        return 1
+    c = db()
+    c.execute("CREATE TABLE IF NOT EXISTS vecs(id INTEGER PRIMARY KEY, v BLOB NOT NULL)")
+    c.commit()
+    ok_meta, why_meta, fp = _ensure_embed_meta(c, rebuild_if_changed=True)
+    if not ok_meta:
+        print("无法开始编码：%s" % why_meta)
+        c.close()
+        return 1
+    if fp:
+        print("模型：%s  dim=%s  sha256=%s…" % (fp["name"], fp["dim"], fp["sha256"][:16]))
+    need = c.execute(
+        "SELECT d.id, d.body FROM docs d LEFT JOIN vecs v ON v.id = d.id WHERE v.id IS NULL ORDER BY d.id"
+    ).fetchall()
+    total_all = c.execute("SELECT COUNT(*) FROM docs").fetchone()[0]
+    print("库中 %d 块，待编码 %d 块" % (total_all, len(need)))
+    if not need:
+        print("向量已是最新")
+        c.close()
+        return 0
+    t0 = time.time()
+    done = 0
+    B = 32
+    for i in range(0, len(need), B):
+        batch = need[i:i + B]
+        vecs = _encode([b[1] or "" for b in batch], batch=len(batch))
+        c.executemany("INSERT OR REPLACE INTO vecs(id, v) VALUES(?, ?)",
+                      [(b[0], vecs[j].tobytes()) for j, b in enumerate(batch)])
+        c.commit()
+        done += len(batch)
+        if done % 640 == 0 or done == len(need):
+            el = time.time() - t0
+            eta = el / done * (len(need) - done) if done else 0
+            print("  %6d/%d  %.0fs elapsed, ~%.0fs left" % (done, len(need), el, eta))
+    n_total = c.execute("SELECT COUNT(*) FROM vecs").fetchone()[0]
+    c.execute("UPDATE embed_meta SET count=? WHERE id=1", (n_total,))
+    c.commit()
+    c.close()
+    print("完成：%d 块，用时 %.1fs，索引中共 %d 条向量" % (len(need), time.time() - t0, n_total))
+    return 0
+
+
+def _semantic_rows(query, a):
+    """向量检索：只读向量做矩阵乘，再按 id 回查 top-k 的正文。
+
+    旧实现每条查询都 JOIN 读出全部 59114 行的 body + BLOB（121MB），
+    这是 p95 600ms 的主因；现在向量走进程内缓存、正文只取命中项。
+    """
+    import numpy as np
+    ok, why = _semantic_available()
+    if not ok:
+        print("语义检索不可用：%s" % why)
+        return None
+    c = db()
+    try:
+        c.execute("CREATE TABLE IF NOT EXISTS vecs(id INTEGER PRIMARY KEY, v BLOB NOT NULL)")
+    except sqlite3.Error:
+        pass
+    ok_meta, why_meta, _fp = _ensure_embed_meta(c, rebuild_if_changed=False)
+    if not ok_meta:
+        print("语义检索已阻断：%s" % why_meta)
+        c.close()
+        return None
+
+    ids, mat = _load_vectors(c)
+    if ids is None or mat is None:
+        total = c.execute("SELECT COUNT(*) FROM vecs").fetchone()[0]
+        c.close()
+        if total == 0:
+            print("还没有向量索引，先运行：kb.py embed")
+        else:
+            print("没有命中（该分区不存在或尚未编码）。")
+        return None
+
+    qv = _encode([query])[0].astype(np.float32)
+    if mat.shape[1] != qv.shape[0]:
+        c.close()
+        print("向量维度不匹配（%d vs %d）" % (mat.shape[1], qv.shape[0]))
+        return None
+
+    sims = mat @ qv
+    take = max(int(getattr(a, "k", 5)) * 4, 50)
+    top_idx = np.argsort(-sims)[:take]
+    top_ids = [int(ids[i]) for i in top_idx]
+    if not top_ids:
+        c.close()
+        return []
+
+    ph = ",".join("?" * len(top_ids))
+    proj_where, proj_params = "", []
+    if getattr(a, "project", None):
+        parts = [p for p in a.project.split(",") if p]
+        proj_where = " AND project IN (%s)" % ",".join("?" * len(parts))
+        proj_params = parts
+    rows = c.execute(
+        "SELECT id, project, path, title, body FROM docs WHERE id IN (%s)%s" % (ph, proj_where),
+        top_ids + proj_params).fetchall()
+    c.close()
+    if not rows:
+        print("没有命中（该分区不存在或尚未编码）。")
+        return None
+    id2row = {r[0]: r for r in rows}
+    scored = []
+    for idx in top_idx:
+        rid = int(ids[idx])
+        r = id2row.get(rid)
+        if r is None:
+            continue
+        scored.append((float(sims[idx]), r[0], r[1], r[2], r[3], r[4]))
+    return scored
+
+
+def main():
+    # Windows 控制台默认代码页不是 UTF-8，中文输出会 UnicodeEncodeError；强制切到 UTF-8
+    try:
+        sys.stdout.reconfigure(encoding="utf-8", errors="replace")
+        sys.stderr.reconfigure(encoding="utf-8", errors="replace")
+    except Exception:
+        pass
+    ap = argparse.ArgumentParser(description="local AI knowledge base (SQLite)")
+    sub = ap.add_subparsers(dest="cmd", required=True)
+
+    p = sub.add_parser("init")
+    p.set_defaults(func=cmd_init)
+
+    p = sub.add_parser("add")
+    p.add_argument("project")
+    p.add_argument("paths", nargs="+")
+    p.set_defaults(func=cmd_add)
+
+    p = sub.add_parser("search")
+    p.add_argument("query")
+    p.add_argument("--semantic", action="store_true", help="use embedding similarity instead of keyword matching")
+    p.add_argument("--keyword", action="store_true", help="force pure keyword (literal) search")
+    p.add_argument("--hybrid", action="store_true", help="fuse keyword + semantic (this is the default)")
+    p.add_argument("--min-score", type=float, default=0.0,
+                   help="semantic only: drop hits below this cosine score (try 0.45)")
+    p.add_argument("--project", default=None)
+    p.add_argument("-k", type=int, default=8)
+    p.add_argument("--chars", type=int, default=900)
+    p.add_argument("--full", action="store_true")
+    p.set_defaults(func=cmd_search)
+
+    p = sub.add_parser("embed")
+    p.set_defaults(func=cmd_embed)
+
+    p = sub.add_parser("stats")
+    p.set_defaults(func=cmd_stats)
+
+    p = sub.add_parser("list")
+    p.add_argument("--project", default=None)
+    p.set_defaults(func=cmd_list)
+
+    p = sub.add_parser("overview")
+    p.add_argument("--project", default=None)
+    p.add_argument("--max-groups", type=int, default=10)
+    p.set_defaults(func=cmd_overview)
+
+    p = sub.add_parser("drop")
+    p.add_argument("project")
+    p.set_defaults(func=cmd_drop)
+
+    p = sub.add_parser("sync")
+    p.set_defaults(func=cmd_sync)
+
+    p = sub.add_parser("rm")
+    p.add_argument("path", help="要移除索引的文件绝对路径")
+    p.set_defaults(func=cmd_rm)
+
+    p = sub.add_parser("rebuild")
+    p.set_defaults(func=cmd_rebuild)
+
+    p = sub.add_parser("backup")
+    p.add_argument("--force", action="store_true", help="back up even if the db is unchanged")
+    p.set_defaults(func=cmd_backup)
+
+    p = sub.add_parser("backups")
+    p.set_defaults(func=cmd_backups)
+
+    p = sub.add_parser("doctor")
+    p.set_defaults(func=cmd_doctor)
+
+    p = sub.add_parser("restore")
+    p.add_argument("file")
+    p.add_argument("--from-mirror", action="store_true")
+    p.set_defaults(func=cmd_restore)
+
+    a = ap.parse_args()
+    a.func(a)
+
+
+if __name__ == "__main__":
+    main()
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+

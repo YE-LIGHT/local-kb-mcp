@@ -1,0 +1,32 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 64 64" width="64" height="64" role="img" aria-label="Local knowledge base">
+  <defs>
+    <linearGradient id="bg" x1="0" y1="0" x2="1" y2="1">
+      <stop offset="0" stop-color="#5b8cff"/>
+      <stop offset="0.55" stop-color="#3a6ef0"/>
+      <stop offset="1" stop-color="#2a4fc9"/>
+    </linearGradient>
+    <linearGradient id="glass" x1="0" y1="0" x2="0" y2="1">
+      <stop offset="0" stop-color="#ffffff" stop-opacity="0.98"/>
+      <stop offset="1" stop-color="#dbe8ff" stop-opacity="0.92"/>
+    </linearGradient>
+  </defs>
+
+  <rect x="2" y="2" width="60" height="60" rx="15" fill="url(#bg)"/>
+  <rect x="2" y="2" width="60" height="60" rx="15" fill="none" stroke="#ffffff" stroke-opacity="0.18" stroke-width="1"/>
+
+  <!-- database cylinder -->
+  <g fill="none" stroke="url(#glass)" stroke-width="3" stroke-linecap="round" stroke-linejoin="round">
+    <ellipse cx="25" cy="20" rx="12.5" ry="4.8"/>
+    <path d="M12.5 20v8.4c0 2.65 5.6 4.8 12.5 4.8s12.5-2.15 12.5-4.8V20"/>
+    <path d="M12.5 28.4v8.4c0 2.65 5.6 4.8 12.5 4.8 2.2 0 4.26-.27 6-.74"/>
+  </g>
+
+  <!-- magnifier -->
+  <circle cx="41.5" cy="40" r="8.4" fill="#2a4fc9" fill-opacity="0.35"/>
+  <circle cx="41.5" cy="40" r="8.4" fill="none" stroke="url(#glass)" stroke-width="3.2"/>
+  <path d="M47.6 46.1 L54.5 53" stroke="url(#glass)" stroke-width="3.6" stroke-linecap="round"/>
+
+  <!-- sparkle -->
+  <path d="M34 15.5 l1.15 2.85 2.85 1.15 -2.85 1.15 -1.15 2.85 -1.15-2.85 -2.85-1.15 2.85-1.15z"
+        fill="#ffffff" fill-opacity="0.9"/>
+</svg>

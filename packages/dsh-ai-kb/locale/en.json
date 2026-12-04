@@ -1,0 +1,7 @@
+{
+  "meta": {
+    "title": "Local Knowledge Base",
+    "description": "Self-contained local knowledge-base plugin: bundles its backend and CLI, registers search/overview/stats tools, and keeps the data directory configurable.",
+    "detail": "docs/DETAIL.md"
+  }
+}
