@@ -1800,9 +1800,16 @@ def cmd_embed(a):
         "SELECT d.id, d.body FROM docs d LEFT JOIN vecs v ON v.id = d.id WHERE v.id IS NULL ORDER BY d.id"
     ).fetchall()
     total_all = c.execute("SELECT COUNT(*) FROM docs").fetchone()[0]
+    orphan = c.execute("DELETE FROM vecs WHERE id NOT IN (SELECT id FROM docs)").rowcount
+    if orphan:
+        c.commit()
+        print("清理孤儿向量 %d 条" % orphan)
     print("库中 %d 块，待编码 %d 块" % (total_all, len(need)))
     if not need:
-        print("向量已是最新")
+        n_vec = c.execute("SELECT COUNT(*) FROM vecs").fetchone()[0]
+        c.execute("UPDATE embed_meta SET count=? WHERE id=1", (n_vec,))
+        c.commit()
+        print("向量已是最新（%d 条）" % n_vec)
         c.close()
         return 0
     t0 = time.time()
