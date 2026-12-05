@@ -58,6 +58,9 @@ jobs:
       - name: import regression (docx)
         run: python eval/test_import.py
 
+      - name: structured data extraction test
+        run: python eval/test_structured.py
+
       - name: stats
         run: python kb.py stats
 

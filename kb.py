@@ -280,24 +280,140 @@ def _fetch_url(url, timeout=30):
         return urllib.request.urlopen(req, timeout=timeout, context=ctx)
 
 
+_CIVITAI_RE = re.compile(r"https?://(?:www\.)?civitai\.com/models/(\d+)", re.I)
+
+
+def _civitai_markdown(url):
+    """Build a readable markdown note for a Civitai model via its public API."""
+    m = _CIVITAI_RE.search(url)
+    if not m:
+        return None
+    api = "https://civitai.com/api/v1/models/%s" % m.group(1)
+    with _fetch_url(api, timeout=30) as r:
+        data = json.loads(r.read(4 * 1024 * 1024).decode("utf-8", "replace"))
+    name = (data.get("name") or "Civitai model").strip()
+    lines = []
+    fields = [
+        ("Type", data.get("type")),
+        ("Creator", (data.get("creator") or {}).get("username")),
+        ("Base model", ", ".join(data.get("baseModels") or [])),
+        ("NSFW", data.get("nsfw")),
+    ]
+    stats = data.get("stats") or {}
+    if stats:
+        fields.append(("Stats", "downloads %s, likes %s, comments %s" % (
+            stats.get("downloadCount"), stats.get("thumbsUpCount"), stats.get("commentCount"))))
+    lic = []
+    for k in ("allowNoCredit", "allowCommercialUse", "allowDerivatives", "allowDifferentLicense"):
+        if k in data:
+            lic.append("%s=%s" % (k, data.get(k)))
+    if lic:
+        fields.append(("License", ", ".join(lic)))
+    for k, v in fields:
+        if v not in (None, "", []):
+            lines.append("- **%s**: %s" % (k, v))
+    tags = [t for t in (data.get("tags") or []) if isinstance(t, str)]
+    if tags:
+        lines.append("- **Tags**: %s" % ", ".join(tags))
+    desc = html_to_text(data.get("description") or "")
+    if desc.strip():
+        lines += ["", "## Description", "", desc.strip()]
+    versions = data.get("modelVersions") or []
+    for v in versions[:3]:
+        lines += ["", "## Version %s" % (v.get("name") or v.get("id")), ""]
+        lines.append("- Base model: %s" % v.get("baseModel"))
+        if v.get("publishedAt"):
+            lines.append("- Published: %s" % v.get("publishedAt"))
+        tw = [t for t in (v.get("trainedWords") or []) if t]
+        if tw:
+            lines.append("- **Trigger words**: `%s`" % "` / `".join(tw))
+        files = v.get("files") or []
+        for f in files[:5]:
+            size = f.get("sizeKB")
+            size_mb = ("%.2f MB" % (size / 1024.0)) if isinstance(size, (int, float)) else size
+            lines.append("- File: %s (%s, %s)" % (f.get("name"), f.get("type"), size_mb))
+            if f.get("downloadUrl"):
+                lines.append("  - Download: %s" % f.get("downloadUrl"))
+    return name, "\n".join(lines).strip() + "\n"
+
+
+def _strip_fragment(s):
+    return re.sub(r"\s+", " ", html_to_text(str(s))).strip()
+
+
+def _structured_text(page):
+    """Extract article text from JSON-LD or Next.js __NEXT_DATA__ payloads."""
+    parts = []
+    for m in re.finditer(r'(?is)<script[^>]+type=["\']application/ld\+json["\'][^>]*>(.*?)</script>', page):
+        try:
+            obj = json.loads(m.group(1))
+        except Exception:
+            continue
+        stack = [obj]
+        while stack:
+            cur = stack.pop()
+            if isinstance(cur, dict):
+                for k, v in cur.items():
+                    if isinstance(v, str) and k in ("articleBody", "description", "text") and len(v) >= 80:
+                        parts.append(_strip_fragment(v))
+                    else:
+                        stack.append(v)
+            elif isinstance(cur, list):
+                stack.extend(cur)
+    m = re.search(r'(?is)<script[^>]+id=["\']__NEXT_DATA__["\'][^>]*>(.*?)</script>', page)
+    if m:
+        try:
+            obj = json.loads(m.group(1))
+        except Exception:
+            obj = None
+        stack = [obj]
+        seen = 0
+        while stack and seen < 8:
+            cur = stack.pop()
+            if isinstance(cur, dict):
+                for k, v in cur.items():
+                    if isinstance(v, str) and k in ("articleBody", "content", "body", "description") and len(v) >= 80:
+                        t = _strip_fragment(v)
+                        if t and t not in parts:
+                            parts.append(t)
+                            seen += 1
+                    elif isinstance(v, (dict, list)):
+                        stack.append(v)
+            elif isinstance(cur, list):
+                stack.extend(cur)
+    out = "\n\n".join(p for p in parts if p)
+    return out[:40000]
+
+
 def cmd_import(a):
     """Import a URL (HTML → markdown) or a local .docx/.pdf into a project."""
     src = (a.source or "").strip()
     title = (getattr(a, "title", "") or "").strip()
     if re.match(r"^https?://", src, re.I):
         import html as _html
-        try:
-            with _fetch_url(src) as r:
-                raw = r.read(10 * 1024 * 1024)
-                charset = r.headers.get_content_charset() or "utf-8"
-        except Exception as e:
-            print("fetch failed: %s" % repr(e)[:120])
-            return 1
-        page = raw.decode(charset, "ignore")
-        if not title:
-            m = re.search(r"(?is)<title[^>]*>(.*?)</title>", page)
-            title = _html.unescape(m.group(1)).strip() if m else src
-        body = html_to_text(page)
+        civitai = _CIVITAI_RE.search(src)
+        if civitai:
+            try:
+                title, body = _civitai_markdown(src)
+            except Exception as e:
+                print("civitai api failed: %s" % repr(e)[:120])
+                return 1
+        else:
+            try:
+                with _fetch_url(src) as r:
+                    raw = r.read(10 * 1024 * 1024)
+                    charset = r.headers.get_content_charset() or "utf-8"
+            except Exception as e:
+                print("fetch failed: %s" % repr(e)[:120])
+                return 1
+            page = raw.decode(charset, "ignore")
+            if not title:
+                m = re.search(r"(?is)<title[^>]*>(.*?)</title>", page)
+                title = _html.unescape(m.group(1)).strip() if m else src
+            body = html_to_text(page)
+            structured = _structured_text(page)
+            if structured and len(structured) >= 300:
+                body = structured + ("\n\n" + body if len(structured) < 1500 else "")
         if not body.strip():
             print("no readable text extracted from %s" % src)
             return 1

@@ -6,7 +6,7 @@ All notable changes to this project are documented here. The format follows [Kee
 
 ### Added
 
-- `import` command: fetch an `http(s)` page and save readable markdown under `imports/<project>/`, or import a local `.docx` / `.pdf`. `.docx` uses only the standard library; `.pdf` needs optional `pypdf`.
+- `import` command: fetch an `http(s)` page and save readable markdown under `imports/<project>/`, or import a local `.docx` / `.pdf`. `.docx` uses only the standard library; `.pdf` needs optional `pypdf`. Civitai model URLs are read through the public API; JSON-LD and Next.js `__NEXT_DATA__` payloads are extracted before falling back to plain HTML text.
 - `status` command (and `--json`) for a one-screen summary of data directory, database/WAL size, documents, projects, vector coverage, embedding model, backups, and unindexed inbox notes.
 - `doctor --deep`: checks FTS row parity, missing/orphan vectors, embedding metadata drift, duplicate chunks, missing source files, WAL size, and newest-backup readability. `doctor` now exits non-zero when issues are found, so it can gate CI.
 - Natural Chinese queries without spaces: hybrid search falls back to CJK bigram terms when the literal phrase misses, and boosts the result carrying the query's only matching 4-character phrase (gated to how-to questions such as 怎么/如何).

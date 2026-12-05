@@ -83,6 +83,8 @@ python kb.py sync
 python kb.py rm "inbox/notes/example.md"
 ```
 
+`import` 会自动识别 Civitai 模型页（`civitai.com/models/<id>`）并调用公开 API，抓取触发词、底模、文件与描述，而不是只拿到 JS 壳；内嵌 JSON-LD 或 Next.js `__NEXT_DATA__` 的页面会优先读取结构化数据。PDF 导入需要可选的 `pypdf`。
+
 ## 检索模式
 
 | 模式 | 命令 | 适用场景 |

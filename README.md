@@ -83,6 +83,8 @@ python kb.py sync
 python kb.py rm "inbox/notes/example.md"
 ```
 
+`import` recognizes Civitai model pages (`civitai.com/models/<id>`) and reads them through the public API, so trigger words, base model, files, and description are captured instead of the JavaScript shell. Pages that embed JSON-LD or Next.js `__NEXT_DATA__` payloads are read from that structured data first. PDF import needs the optional `pypdf` package.
+
 ## Retrieval modes
 
 | Mode | Command | Best for |
