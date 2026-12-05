@@ -1,6 +1,6 @@
 {
   "name": "dsh-local-kb-host",
-  "version": "0.2.6",
+  "version": "0.2.7",
   "type": "module",
   "description": "自包含本地知识库 Host 插件 / Self-contained local knowledge-base Host plugin with search, notes, and a bundled Python backend.",
   "keywords": [
@@ -22,6 +22,7 @@
     "index.js",
     "backend/kb.py",
     "backend/kb_cli.py",
+    "backend/cacert.pem",
     "cordis.patch.yml",
     "locale/*.json",
     "docs",
@@ -44,5 +45,6 @@
   },
   "license": "MIT"
 }
+
 
 
