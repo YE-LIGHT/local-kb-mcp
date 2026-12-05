@@ -1,0 +1,14 @@
+[
+  {"query": "示例工作流 节点数", "expect": ["pipeline.md"]},
+  {"query": "为什么固定正向不参与分段重组", "expect": ["promptpanel.md"]},
+  {"query": "PrintLoRA 训练了多少张图", "expect": ["printlora.md"]},
+  {"query": "备份为什么按 mtime 排序", "expect": ["backup.md"]},
+  {"query": "bge-small 模型放在哪个目录", "expect": ["embedding.md"]},
+  {"query": "怎么把笔记沉淀到知识库", "expect": ["deposit.md"]},
+  {"query": "怎么查图片服务端口", "expect": ["ports.md"]},
+  {"query": "语音合成音频怎么找", "expect": ["voice.md"]},
+  {"query": "怎么查提示词面板词条数", "expect": ["promptpanel.md"]},
+  {"query": "印刷滤镜 LoRA", "expect": ["printlora.md"]},
+  {"query": "backup 文件在哪", "expect": ["backup.md"]},
+  {"query": "语义检索怎么配置模型", "expect": ["embedding.md"]}
+]

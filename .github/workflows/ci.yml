@@ -46,6 +46,12 @@ jobs:
       - name: search Chinese two-char word
         run: python kb.py search "检索"
 
+      - name: retrieval eval gate
+        shell: bash
+        run: |
+          python eval/run_eval.py --min-top1 0.95 --min-top3 0.95 | tee eval.log
+          grep -q "RESULT: PASS" eval.log
+
       - name: stats
         run: python kb.py stats
 
