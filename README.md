@@ -24,7 +24,7 @@ The core CLI and MCP server use only the Python standard library. Your documents
 
 - **Local-first**: no hosted database, API key, or external retrieval service is required.
 - **Agent-ready**: use the CLI directly, connect any MCP-compatible host, or install the self-contained DeepSeek Harness plugin.
-- **Retrieval that fits technical notes**: adaptive hybrid ranking, exact-identifier protection, project filters, and an optional local BGE embedding model.
+- **Retrieval that fits technical notes**: adaptive hybrid ranking, exact-identifier protection, project filters, and an auto-downloaded local BGE embedding model.
 - **Maintainable data**: incremental imports, partition overviews, note ingestion and removal, verified backups, and built-in health checks.
 
 ## Features
@@ -34,7 +34,7 @@ The core CLI and MCP server use only the Python standard library. Your documents
 - **Incremental imports**: skip unchanged files using content SHA1; retry interrupted batches without re-importing everything.
 - **Four retrieval modes**: hybrid (default), keyword, semantic, and semantic with a minimum score.
 - **Exact identifier protection**: function names, node names, and other single ASCII identifiers automatically use literal keyword search.
-- **Optional local embeddings**: use a BGE Chinese ONNX model; missing models or dependencies fall back to keyword search.
+- **Local embeddings, zero setup in the DSH plugin**: the plugin downloads the BGE Chinese ONNX model on first activation; the CLI can fetch it with `python kb.py model`. Missing model or dependencies fall back to keyword search.
 - **Partition overview**: inspect file/chunk counts, common subdirectories, and topic terms before searching.
 - **Knowledge inbox**: write reusable notes under `inbox/<project>/`, ingest them with `sync`, or create them directly through `deposit`.
 - **Verifiable backups**: gzip compression, rotation, optional mirrored copies, SHA256 checks, and restore path-traversal protection.
@@ -46,7 +46,7 @@ The core CLI and MCP server use only the Python standard library. Your documents
 |---|---|
 | Core CLI / MCP server | Python 3.8+ and SQLite 3.24+; no third-party Python packages required |
 | DSH Host plugin | Python 3.10+; `python` or `py -3` available, or configure `pythonPath` |
-| Semantic search (optional) | `onnxruntime`, `tokenizers`, `numpy`, and a BGE Chinese ONNX model |
+| Semantic search | `onnxruntime`, `tokenizers`, `numpy`, and a BGE Chinese ONNX model (auto-downloaded by the plugin) |
 
 ## Quick start
 
@@ -63,7 +63,7 @@ python kb.py search "keyword another-term" -k 5
 python kb.py search "keyword" --project notes
 python kb.py search "keyword" --full
 
-# 4) Optional: build local embeddings
+# 4) Optional for CLI: fetch the model, then build local embeddings\npython kb.py model
 python kb.py embed
 python kb.py search "a paraphrased query" --semantic
 
@@ -200,4 +200,5 @@ Supported extensions: `.md`, `.txt`, `.markdown`, `.json`, `.py`, `.yaml`, `.yml
 ## License
 
 MIT — see [LICENSE](LICENSE).
+
 

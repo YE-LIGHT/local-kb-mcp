@@ -326,6 +326,12 @@ export function apply(ctx, config = {}) {
     if (typeof dispose === 'function') disposers.push(dispose);
   }
 
+  // First activation: create the data dir/db and fetch the embedding model in
+  // the background. Tools keep working with keyword fallback until it lands.
+  runCli('init', {}, config).catch((err) => {
+    console.error('[ai-kb] background init failed:', err && err.message ? err.message : err);
+  });
+
   return () => {
     for (const dispose of disposers) {
       try {

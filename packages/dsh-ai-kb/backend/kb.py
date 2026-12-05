@@ -513,13 +513,17 @@ def cmd_sync(a):
         print("inbox 里没有可入库的项目目录（_ 开头会跳过）")
 
 
-def deposit_note(project, title, content):
+def deposit_note(project, title, content, allow_new=False):
     """把一篇可复用笔记写进 inbox/<project>/ 并立即入库（含向量）；返回 (path, chunks, vecs, warn)。"""
     c = db()
     projs = [r[0] for r in c.execute("SELECT DISTINCT project FROM docs").fetchall()]
     if project not in projs:
-        c.close()
-        raise ValueError("未知项目：%s（可选：%s）" % (project, ", ".join(sorted(projs))))
+        if not allow_new:
+            c.close()
+            raise ValueError("未知项目：%s（可选：%s）" % (project, ", ".join(sorted(projs))))
+        if not re.match(r"^[A-Za-z0-9_\u4e00-\u9fff-]{1,32}$", project) or project[0] in "._":
+            c.close()
+            raise ValueError("非法项目名：%s" % project)
     raw = (content or "").strip()
     if not raw:
         c.close()
@@ -561,7 +565,8 @@ def deposit_note(project, title, content):
         ok, _why = _semantic_available()
         if ok and ids:
             c.execute("CREATE TABLE IF NOT EXISTS vecs(id INTEGER PRIMARY KEY, v BLOB NOT NULL)")
-            ok_meta, _why_meta, _fp = _ensure_embed_meta(c)
+            _nvec = c.execute("SELECT COUNT(*) FROM vecs").fetchone()[0]
+            ok_meta, _why_meta, _fp = _ensure_embed_meta(c, rebuild_if_changed=(_nvec == 0))
             if ok_meta:
                 vecs = _encode([b for _t, b in chunks], batch=32)
                 c.executemany("INSERT OR REPLACE INTO vecs(id, v) VALUES(?, ?)",
@@ -1048,9 +1053,18 @@ def cmd_doctor(a):
     return 0 if ok else 1
 
 
+def cmd_model(a):
+    ok, why = ensure_embed_model()
+    print("embedding model: %s (%s)" % (EMBED_DIR, why))
+    return 0 if ok else 1
+
+
 def cmd_init(a):
     """初始化数据目录与空库（首次使用）。"""
     os.makedirs(AI_KB_HOME, exist_ok=True)
+    if getattr(a, "model", False):
+        ok, why = ensure_embed_model()
+        print("model     : %s (%s)" % (EMBED_DIR, why))
     c = db()
     n = c.execute("SELECT COUNT(*) FROM docs").fetchone()[0]
     c.close()
@@ -1068,6 +1082,65 @@ def cmd_init(a):
 EMBED_DIR = os.environ.get("AI_KB_EMBED_MODEL") or os.path.join(AI_KB_HOME, "models", "bge-small-zh-v1.5")
 EMBED_DIM = 512
 _EMBED_CACHE = {}
+
+MODEL_ZIP_URL = os.environ.get("AI_KB_MODEL_URL") or (
+    "https://github.com/YE-LIGHT/local-kb-mcp/releases/download/model-v1/bge-small-zh-v1.5.zip")
+MODEL_ZIP_SHA256 = (os.environ.get("AI_KB_MODEL_SHA256") or
+                    "f555d70d54135234e91b13e0b6a57fd67b81dd19e1798ef6d463b79b303f470c").lower()
+
+
+def ensure_embed_model(quiet=False):
+    """确保本地 BGE ONNX 模型存在；缺失时从发布页下载并校验 SHA256。"""
+    need = [os.path.join(EMBED_DIR, n) for n in ("model.onnx", "tokenizer.json")]
+    if all(os.path.exists(p) for p in need):
+        return True, "ready"
+    try:
+        import tempfile
+        import urllib.request
+        import zipfile
+
+        os.makedirs(os.path.dirname(EMBED_DIR), exist_ok=True)
+        tmp = tempfile.NamedTemporaryFile(prefix="ai-kb-model-", suffix=".zip", delete=False)
+        tmp.close()
+        h = hashlib.sha256()
+        if not quiet:
+            print("downloading embedding model (~95 MB): %s" % MODEL_ZIP_URL, file=sys.stderr)
+        with urllib.request.urlopen(MODEL_ZIP_URL, timeout=60) as r, open(tmp.name, "wb") as f:
+            total = int(r.headers.get("Content-Length") or 0)
+            got = 0
+            last = -1
+            while True:
+                chunk = r.read(1024 * 256)
+                if not chunk:
+                    break
+                f.write(chunk)
+                h.update(chunk)
+                got += len(chunk)
+                if not quiet and total:
+                    pct = got * 100 // total
+                    if pct >= last + 5:
+                        print("  %d%%" % pct, file=sys.stderr)
+                        last = pct
+        actual = h.hexdigest()
+        if actual != MODEL_ZIP_SHA256:
+            raise RuntimeError("SHA256 mismatch: %s" % actual)
+        with zipfile.ZipFile(tmp.name) as z:
+            z.extractall(os.path.dirname(EMBED_DIR))
+        if not os.path.exists(os.path.join(EMBED_DIR, "model.onnx")):
+            src = os.path.join(os.path.dirname(EMBED_DIR), "bge-small-zh-v1.5")
+            if os.path.isdir(src) and os.path.abspath(src) != os.path.abspath(EMBED_DIR):
+                shutil.copytree(src, EMBED_DIR, dirs_exist_ok=True)
+        if not os.path.exists(os.path.join(EMBED_DIR, "model.onnx")):
+            raise RuntimeError("model files missing after extraction")
+        return True, "downloaded"
+    except Exception as e:
+        return False, "%s: %s" % (type(e).__name__, e)
+    finally:
+        try:
+            if 'tmp' in locals() and os.path.exists(tmp.name):
+                os.unlink(tmp.name)
+        except Exception:
+            pass
 
 
 def _semantic_available():
@@ -1664,7 +1737,11 @@ def main():
     sub = ap.add_subparsers(dest="cmd", required=True)
 
     p = sub.add_parser("init")
+    p.add_argument("--model", action="store_true", help="download the embedding model if missing")
     p.set_defaults(func=cmd_init)
+
+    p = sub.add_parser("model")
+    p.set_defaults(func=cmd_model)
 
     p = sub.add_parser("add")
     p.add_argument("project")
@@ -1734,6 +1811,11 @@ def main():
 
 if __name__ == "__main__":
     main()
+
+
+
+
+
 
 
 

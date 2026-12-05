@@ -230,7 +230,9 @@ def main():
         if cmd == "init":
             with contextlib.redirect_stdout(io.StringIO()):
                 kb.db().close()
-            out = {"ok": True, "data_dir": kb.AI_KB_HOME}
+            model_ok, model_why = kb.ensure_embed_model(quiet=True)
+            out = {"ok": True, "data_dir": kb.AI_KB_HOME,
+                   "model": "ready" if model_ok else model_why}
         elif cmd == "search":
             out = _search(payload)
         elif cmd == "overview":
@@ -253,4 +255,6 @@ def main():
 
 if __name__ == "__main__":
     sys.exit(main())
+
+
 

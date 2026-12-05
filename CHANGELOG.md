@@ -7,10 +7,12 @@ All notable changes to this project are documented here. The format follows [Kee
 ### Added
 
 - Natural Chinese queries without spaces: hybrid search falls back to CJK bigram terms when the literal phrase misses, and boosts the result carrying the query's only matching 4-character phrase (gated to how-to questions such as 怎么/如何).
+- Zero-setup semantic search: `kb.py model` downloads the BGE-small-zh ONNX bundle from a GitHub Release and verifies SHA256; the DSH plugin runs this on first activation, so embeddings work without manual files.
 
 ### Changed
 
 - README notes that natural phrases work and space-separated terms remain more precise.
+
 ## [1.2.1] - 2026-12-04
 
 ### Added
@@ -88,4 +90,6 @@ All notable changes to this project are documented here. The format follows [Kee
 
 - First Host-plugin release (`plugin-v0.1.0`): bundled Python backend and JSON CLI.
 - Six tools: `aikb_search`, `aikb_overview`, `aikb_stats`, `aikb_deposit`, `aikb_sync`, and `aikb_rm`.
+
+
 
