@@ -249,9 +249,20 @@ def _slug(text, limit=48):
     return (s[:limit].strip("-") or "import")
 
 
-def _tls_fallback_context():
-    """Build a verifying TLS context from certifi, then the OS store, then unverified."""
+def _ssl_context():
+    """Return a verifying TLS context.
+
+    Order: AI_KB_CA_FILE -> bundled cacert.pem -> certifi -> OS trust store.
+    Set AI_KB_INSECURE_TLS=1 only to opt into skipping verification explicitly.
+    """
     import ssl
+
+    env = os.environ.get("AI_KB_CA_FILE")
+    if env and os.path.exists(env):
+        return ssl.create_default_context(cafile=env)
+    bundled = os.path.join(os.path.dirname(os.path.abspath(__file__)), "cacert.pem")
+    if os.path.exists(bundled):
+        return ssl.create_default_context(cafile=bundled)
     try:
         import certifi
         return ssl.create_default_context(cafile=certifi.where())
@@ -262,22 +273,19 @@ def _tls_fallback_context():
         return truststore.SSLContext(ssl.PROTOCOL_TLS_CLIENT)
     except Exception:
         pass
-    print("warning: TLS certificate verification failed; retrying without verification")
-    return ssl._create_unverified_context()
+    if os.environ.get("AI_KB_INSECURE_TLS") == "1":
+        print("warning: AI_KB_INSECURE_TLS=1, TLS verification is disabled", file=sys.stderr)
+        return ssl._create_unverified_context()
+    raise RuntimeError(
+        "no CA certificate bundle available. Set AI_KB_CA_FILE to a PEM file, "
+        "install certifi, or set AI_KB_INSECURE_TLS=1 to skip verification."
+    )
 
 
 def _fetch_url(url, timeout=30):
-    """Fetch a URL, retrying with a CA bundle / OS trust store on TLS errors."""
-    import ssl
+    """Fetch a URL with certificate verification."""
     req = urllib.request.Request(url, headers={"User-Agent": "ai-kb/1.0"})
-    try:
-        return urllib.request.urlopen(req, timeout=timeout)
-    except Exception as e:
-        reason = getattr(e, "reason", e)
-        if not isinstance(reason, ssl.SSLCertVerificationError):
-            raise
-        ctx = _tls_fallback_context()
-        return urllib.request.urlopen(req, timeout=timeout, context=ctx)
+    return urllib.request.urlopen(req, timeout=timeout, context=_ssl_context())
 
 
 _CIVITAI_RE = re.compile(r"https?://(?:www\.)?civitai\.com/models/(\d+)", re.I)
@@ -1520,7 +1528,7 @@ def ensure_embed_model(quiet=False):
         h = hashlib.sha256()
         if not quiet:
             print("downloading embedding model (~95 MB): %s" % MODEL_ZIP_URL, file=sys.stderr)
-        with urllib.request.urlopen(MODEL_ZIP_URL, timeout=60) as r, open(tmp.name, "wb") as f:
+        with urllib.request.urlopen(MODEL_ZIP_URL, timeout=60, context=_ssl_context()) as r, open(tmp.name, "wb") as f:
             total = int(r.headers.get("Content-Length") or 0)
             got = 0
             last = -1

@@ -11,6 +11,7 @@ All notable changes to this project are documented here. The format follows [Kee
 - `doctor --deep`: checks FTS row parity, missing/orphan vectors, embedding metadata drift, duplicate chunks, missing source files, WAL size, and newest-backup readability. `doctor` now exits non-zero when issues are found, so it can gate CI.
 - Natural Chinese queries without spaces: hybrid search falls back to CJK bigram terms when the literal phrase misses, and boosts the result carrying the query's only matching 4-character phrase (gated to how-to questions such as 怎么/如何).
 - Zero-setup semantic search: `kb.py model` downloads the BGE-small-zh ONNX bundle from a GitHub Release and verifies SHA256; the DSH plugin runs this on first activation, so embeddings work without manual files.
+- HTTPS imports and first-run model download now use a bundled `cacert.pem` (with `AI_KB_CA_FILE` and OS trust-store fallbacks). Missing CA material fails with an actionable error instead of silently disabling verification; `AI_KB_INSECURE_TLS=1` is the explicit opt-out.
 
 ### Changed
 

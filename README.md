@@ -183,12 +183,16 @@ Do not enable the Host plugin and the legacy MCP wrapper at the same time, or th
 | `AI_KB_EMBED_MODEL` | `<AI_KB_HOME>/models/bge-small-zh-v1.5` | Embedding model directory |
 | `AI_KB_PYTHON` | Auto-detected | Python executable used by the launcher |
 | `AI_KB_PLUGIN_CFG` | Empty | Optional host-plugin configuration checked by `doctor` |
+| `AI_KB_CA_FILE` | Bundled `cacert.pem` | Custom CA bundle for HTTPS imports and model download |
+| `AI_KB_INSECURE_TLS` | Empty | Set to `1` only to skip TLS verification explicitly |
+
+HTTPS uses a bundled `cacert.pem` first, then `certifi`, then the OS trust store. If none is available, the command fails with an actionable error instead of silently disabling verification. For a corporate proxy, point `AI_KB_CA_FILE` at your root CA.
 
 On Windows, local overrides can be placed in `env.cmd` beside `launch.cmd`; keep that file out of version control.
 
 ## Supported files and limits
 
-Supported extensions: `.md`, `.txt`, `.markdown`, `.json`, `.py`, `.yaml`, `.yml`, `.csv`, `.log`, `.html`, and `.htm`, up to 8 MB per file. Convert PDFs, images, and Office documents to text before importing.
+Supported extensions: `.md`, `.txt`, `.markdown`, `.json`, `.py`, `.yaml`, `.yml`, `.csv`, `.log`, `.html`, `.htm`, `.docx`, `.pdf` (PDF needs optional `pypdf`), up to 8 MB per file.
 
 - Keyword matching is literal; queries without spaces fall back to Chinese bigram terms, so natural phrases work (space-separated terms are more precise).
 - Semantic search uses a general Chinese BGE model and may under-rank specialized terminology.

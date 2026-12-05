@@ -183,12 +183,16 @@ Linux/macOS 可直接运行 `python3 <AI_KB_HOME>/kb_mcp.py`。启动器会依�
 | `AI_KB_EMBED_MODEL` | `<AI_KB_HOME>/models/bge-small-zh-v1.5` | embedding 模型目录 |
 | `AI_KB_PYTHON` | 自动探测 | 启动器使用的 Python 可执行文件 |
 | `AI_KB_PLUGIN_CFG` | 空 | 可选：供 `doctor` 检查宿主插件配置 |
+| `AI_KB_CA_FILE` | 包内 `cacert.pem` | HTTPS 导入与模型下载使用的自定义 CA |
+| `AI_KB_INSECURE_TLS` | 空 | 仅显式设为 `1` 时跳过 TLS 校验 |
+
+HTTPS 优先使用包内 `cacert.pem`，其次 `certifi`，再其次系统信任库；都没有时直接报错并给出处理方式，不会静默关闭校验。企业代理可把 `AI_KB_CA_FILE` 指向公司根证书。
 
 Windows 下可把本地覆盖配置写入 `launch.cmd` 同目录的 `env.cmd`，并确保该文件不进入版本控制。
 
 ## 支持格式与限制
 
-支持 `.md`、`.txt`、`.markdown`、`.json`、`.py`、`.yaml`、`.yml`、`.csv`、`.log`、`.html`、`.htm`，单文件上限 8 MB。PDF、图片和 Office 文档需先转换为文本。
+支持 `.md`、`.txt`、`.markdown`、`.json`、`.py`、`.yaml`、`.yml`、`.csv`、`.log`、`.html`、`.htm`、`.docx`、`.pdf`（PDF 需可选依赖 `pypdf`），单文件上限 8 MB。
 
 - 关键词匹配是字面匹配并按空格分词；中文查询建议拆成有意义的词。
 - 语义检索使用通用中文 BGE 模型，专业术语的语义对齐可能有限。
