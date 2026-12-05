@@ -166,7 +166,7 @@ On Linux/macOS, run `python3 <AI_KB_HOME>/kb_mcp.py`. The launcher checks `AI_KB
 The self-contained Host plugin lives in [`packages/dsh-ai-kb`](packages/dsh-ai-kb/) and bundles its Python backend. It does not require a separately configured MCP server.
 
 1. Install from npm: `dsh plugin add dsh-local-kb-host` — the package is published as [`dsh-local-kb-host`](https://www.npmjs.com/package/dsh-local-kb-host). For development, add `packages/dsh-ai-kb` as a local plugin directory instead.
-2. Start a new DSH session. The plugin registers `aikb_search`, `aikb_overview`, `aikb_stats`, `aikb_deposit`, `aikb_sync`, and `aikb_rm`.
+2. Start a new DSH session. The plugin registers `aikb_search`, `aikb_overview`, `aikb_stats`, `aikb_import`, `aikb_deposit`, `aikb_sync`, and `aikb_rm`.
 3. Optional: configure `dataDir` and `pythonPath`. The default data directory is `%LOCALAPPDATA%\ai-kb` on Windows and `~/.ai-kb` on Linux/macOS.
 
 Do not enable the Host plugin and the legacy MCP wrapper at the same time, or their instructions will be duplicated. See the [plugin guide](packages/dsh-ai-kb/README.md) for details.

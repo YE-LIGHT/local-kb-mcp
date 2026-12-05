@@ -5,8 +5,9 @@ import path from 'node:path';
 export const name = 'ai-kb-host';
 export const inject = ['tools', 'systemPrompt'];
 
-const INSTRUCTIONS = `本机有一个可检索的本地资料库 ai-kb，按项目分区存放文档、交接记录、笔记与清单。工具：aikb_search / aikb_overview / aikb_stats / aikb_deposit / aikb_sync / aikb_rm。
+const INSTRUCTIONS = `本机有一个可检索的本地资料库 ai-kb，按项目分区存放文档、交接记录、笔记与清单。工具：aikb_search / aikb_overview / aikb_stats / aikb_import / aikb_deposit / aikb_sync / aikb_rm。
 - 用户问本机项目的具体信息（配置、端口、命令、参数、文档内容、过去决定、清单）时，先 aikb_search；不确定库里有什么分区或主题时，先 aikb_overview 或 aikb_stats。
+- 用户给出 URL、网页或本地文件要求存进知识库/留档时，调用 aikb_import；Civitai 模型页自动走公开 API，HTML 优先提取 JSON-LD/__NEXT_DATA__ 正文；project 省略时落到 notes。
 - 用户给出明确文件路径，或问当前工作区/代码/服务的实时状态时，直接读文件或查状态，不要先检索；资料库是文档快照，与活文件冲突时以当前文件为准并说明差异。
 - query 写自然短语即可（中文自动切二元组）；空格分隔更精确（OR 语义）；默认 hybrid；需要精确字面匹配用 mode=keyword；换说法搜不到用 mode=semantic（嵌入模型缺失时会自动回退关键词）。
 - 命中片段够回答就用；不够再读命中的源文件，不要通读大文件。没有命中就明确说“资料库里没有找到”，不要凭记忆编造。
@@ -145,6 +146,10 @@ const TEXT_OUTPUT = {
       warn: { type: 'string' },
       removed: { type: 'number' },
       moved_to: { type: 'string' },
+      source: { type: 'string' },
+      saved: { type: 'string' },
+      output: { type: 'string' },
+      project: { type: 'string' },
     },
   },
 };
@@ -245,6 +250,34 @@ export function apply(ctx, config = {}) {
     },
   };
 
+  const importTool = {
+    name: 'aikb_import',
+    description:
+      'Import a web page or local file into the local ai-kb and index it immediately. Use when the user provides a URL or file and wants it saved/searchable. Civitai model pages are read through the public API (trigger words, base model, files); HTML pages prefer JSON-LD or Next.js __NEXT_DATA__ text; local .docx and .pdf are supported. project defaults to notes.',
+    parameters: {
+      type: 'object',
+      additionalProperties: false,
+      required: ['source'],
+      properties: {
+        source: { type: 'string', description: 'URL (http/https) or local file path.' },
+        project: { type: 'string', description: 'Target partition; defaults to notes.' },
+        title: { type: 'string', description: 'Optional title override.' },
+      },
+    },
+    output: {
+      ...TEXT_OUTPUT,
+      render: (_args, value) => {
+        if (!value.ok) return [{ type: 'text', text: `ai-kb 错误：${value.error || '未知错误'}` }];
+        const lines = [`imported into ${value.project}: ${value.saved || value.source}`];
+        if (value.output) lines.push(value.output.split('\n').slice(-1)[0]);
+        return [{ type: 'text', text: lines.join('\n') }];
+      },
+    },
+    async execute(args) {
+      return runCli('import', { project: args.project, source: args.source, title: args.title }, config);
+    },
+  };
+
   const depositTool = {
     name: 'aikb_deposit',
     description:
@@ -321,7 +354,7 @@ export function apply(ctx, config = {}) {
     },
   };
 
-  for (const tool of [searchTool, overviewTool, statsTool, depositTool, syncTool, rmTool]) {
+  for (const tool of [searchTool, overviewTool, statsTool, importTool, depositTool, syncTool, rmTool]) {
     const dispose = ctx.tools.register(tool);
     if (typeof dispose === 'function') disposers.push(dispose);
   }

@@ -27,6 +27,7 @@ The data directory contains `kb.db` (SQLite + FTS5) and `inbox/`. Copy this dire
 - `aikb_search`: keyword, hybrid, or semantic search with source paths and chunks.
 - `aikb_overview`: partition, path-group, and topic-term map.
 - `aikb_stats`: indexed file and chunk counts.
+- `aikb_import`: fetch a URL or local file and index it; Civitai model pages use the public API, HTML prefers JSON-LD/`__NEXT_DATA__`, `.docx`/`.pdf` are supported. `project` defaults to `notes`.
 - `aikb_deposit`: write a reusable note and index it immediately; up to 2 notes per call, with a soft limit of 120 lines / 6 KB per note.
 - `aikb_sync`: index handwritten notes under `inbox/<project>/`.
 - `aikb_rm`: remove an inbox note and move it to `inbox/_trash/`.
@@ -58,6 +59,7 @@ Do not enable this Host plugin and the legacy MCP wrapper at the same time, or t
 - `aikb_search`：关键词、混合或语义检索，返回来源路径与片段。
 - `aikb_overview`：查看分区、路径分组和主题词地图。
 - `aikb_stats`：统计已索引文件数与块数。
+- `aikb_import`：抓取 URL 或本地文件并立即入库；Civitai 模型页走公开 API，HTML 优先 JSON-LD/`__NEXT_DATA__`，支持 `.docx`/`.pdf`；`project` 省略时落 `notes`。
 - `aikb_deposit`：写入可复用笔记并立即入库；每次最多 2 篇，每篇软上限 120 行 / 6 KB。
 - `aikb_sync`：索引 `inbox/<项目>/` 下的手写笔记。
 - `aikb_rm`：删除 inbox 笔记并移到 `inbox/_trash/`。

@@ -214,6 +214,26 @@ def _rm(payload):
     return {"ok": True, "removed": len(ids), "moved_to": moved}
 
 
+def _import(payload):
+    project = (payload.get("project") or "notes").strip() or "notes"
+    source = (payload.get("source") or "").strip()
+    title = (payload.get("title") or "").strip()
+    if not source:
+        return {"ok": False, "error": "source 不能为空（URL 或本地文件路径）"}
+    buf = io.StringIO()
+    with contextlib.redirect_stdout(buf):
+        rc = kb.cmd_import(SimpleNamespace(project=project, source=source, title=title))
+    output = buf.getvalue().strip()
+    saved = None
+    for line in output.splitlines():
+        if line.startswith("saved: "):
+            saved = line[7:].strip()
+    if rc not in (0, None):
+        return {"ok": False, "error": output[-400:] or "import failed"}
+    return {"ok": True, "project": project, "source": source,
+            "saved": saved, "output": output[-400:]}
+
+
 def main():
     if len(sys.argv) < 2:
         print(json.dumps({"ok": False, "error": "missing command"}, ensure_ascii=False))
@@ -245,6 +265,8 @@ def main():
             out = _sync(payload)
         elif cmd == "rm":
             out = _rm(payload)
+        elif cmd == "import":
+            out = _import(payload)
         else:
             out = {"ok": False, "error": "unknown command: %s" % cmd}
     except Exception as e:
