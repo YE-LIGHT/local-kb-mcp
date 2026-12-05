@@ -336,7 +336,7 @@ def cmd_search(a):
         body, title = r[3], r[2] or ""
         hit = sum(1 for w in words if w in body or w in title)
         exact = 1.0 if q_low and (q_low in body.lower() or q_low in title.lower()) else 0.0
-        bonus = _path_weight(r[1]) - 1.0
+        bonus = _path_weight(r[1]) - 1.0 + _note_freshness(r[1]) - 1.0
         return (-(hit + 3.0 * exact + 2.0 * bonus +
                   _entity_bonus(words, r[1], title)), len(body))
 
@@ -1542,6 +1542,28 @@ def _path_weight(path):
 _HISTORY_WORDS = ("之前", "上次", "以前", "做过", "历史", "当时", "原来")
 
 
+def _note_freshness(path):
+    """Gently prefer recently written inbox notes over older checklists.
+
+    Only paths under inbox/ are affected; handoffs and source docs keep their
+    existing weights. Missing files fall back to 1.0.
+    """
+    p = (path or "").replace("\\", "/")
+    if not ("/inbox/" in p or p.startswith("inbox/")):
+        return 1.0
+    try:
+        age_days = (time.time() - os.path.getmtime(path)) / 86400.0
+    except OSError:
+        return 1.0
+    if age_days <= 7:
+        return 1.15
+    if age_days <= 30:
+        return 1.08
+    if age_days <= 90:
+        return 1.03
+    return 1.0
+
+
 def _intent_weight(query, path):
     """历史意图：问“之前/上次/做过”时，优先 handoff/记录类文件。"""
     q = query or ""
@@ -1603,7 +1625,7 @@ def _keyword_rows_for_hybrid(query, project, limit=60, with_meta=False, allow_fa
         body, title = r[4], r[3] or ""
         hit = sum(1 for w in words if w in body or w in title)
         exact = 1.0 if q_low and (q_low in body.lower() or q_low in title.lower()) else 0.0
-        bonus = _path_weight(r[2]) - 1.0
+        bonus = _path_weight(r[2]) - 1.0 + _note_freshness(r[2]) - 1.0
         return (-(hit + 3.0 * exact + 2.0 * bonus + _entity_bonus(words, r[2], title)), len(body))
 
     result = sorted(rows, key=score)
@@ -1774,7 +1796,8 @@ def _rrf_merge(kw_rows, sem_rows, k=60, k_rrf=60, w_kw=None, w_sem=1.0,
                 n = sum(1 for w in rare_words if w.lower() in text and df.get(w, 10 ** 9) < 60)
                 if n:
                     scores[key] *= 1.6 if n == 1 else 2.2
-    merged = sorted(((key, val * _path_weight(info[key][1]) * _intent_weight(q, info[key][1]))
+    merged = sorted(((key, val * _path_weight(info[key][1]) * _intent_weight(q, info[key][1])
+                          * _note_freshness(info[key][1]))
                      for key, val in scores.items()),
                     key=lambda x: x[1], reverse=True)
     return [(key, val, info[key]) for key, val in merged[:k]]

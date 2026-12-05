@@ -13,6 +13,7 @@ All notable changes to this project are documented here. The format follows [Kee
 
 ### Changed
 
+- Inbox notes get a small freshness boost in ranking (≤7 days ×1.15, ≤30 days ×1.08, ≤90 days ×1.03; other paths unchanged), so newly deposited notes are not buried by old checklists.
 - README notes that natural phrases work and space-separated terms remain more precise.
 
 ## [1.2.1] - 2026-12-04

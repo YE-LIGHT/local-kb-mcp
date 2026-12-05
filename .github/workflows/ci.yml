@@ -52,6 +52,9 @@ jobs:
           python eval/run_eval.py --min-top1 0.95 --min-top3 0.95 | tee eval.log
           grep -q "RESULT: PASS" eval.log
 
+      - name: freshness ranking test
+        run: python eval/test_freshness.py
+
       - name: stats
         run: python kb.py stats
 
