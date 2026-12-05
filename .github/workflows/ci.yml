@@ -61,6 +61,21 @@ jobs:
       - name: list backups
         run: python kb.py backups
 
+      - name: status (machine-readable smoke)
+        shell: bash
+        run: |
+          python kb.py status --json | tee status.json
+          python - <<'PY'
+          import json
+          s = json.load(open('status.json', encoding='utf-8'))
+          assert s['docs'] > 0 and s['files'] > 0, s
+          assert 'projects' in s and 'backup' in s
+          print('STATUS_OK')
+          PY
+
+      - name: doctor (deep)
+        run: python kb.py doctor --deep
+
       - name: doctor (informational)
         shell: bash
         run: |

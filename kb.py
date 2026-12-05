@@ -1048,9 +1048,180 @@ def cmd_doctor(a):
     else:
         line("launcher", "not needed on this platform", None)
 
+    if getattr(a, "deep", False) and os.path.exists(DB_PATH):
+        print("-" * 66)
+        print("deep checks")
+        try:
+            d = sqlite3.connect(DB_PATH, timeout=10)
+            tabs = {r[0] for r in d.execute("SELECT name FROM sqlite_master WHERE type='table'")}
+            n_docs = d.execute("SELECT COUNT(*) FROM docs").fetchone()[0]
+            if "docs_fts" in tabs:
+                try:
+                    n_fts = d.execute("SELECT COUNT(*) FROM docs_fts").fetchone()[0]
+                    line("fts rows", "%d (docs %d)" % (n_fts, n_docs), n_fts == n_docs)
+                except sqlite3.Error as e:
+                    line("fts rows", "unreadable: %s" % repr(e)[:50], False)
+
+            has_meta = False
+            if "embed_meta" in tabs:
+                row = d.execute("SELECT name, sha256, dim, count, chunk_size, overlap "
+                                "FROM embed_meta WHERE id=1").fetchone()
+                has_meta = row is not None
+                if row:
+                    meta_name, meta_sha, meta_dim, meta_count, meta_chunk, meta_overlap = row
+                    line("embed meta", "%s dim=%s count=%s" % (meta_name, meta_dim, meta_count))
+            if "vecs" in tabs:
+                n_vec = d.execute("SELECT COUNT(*) FROM vecs").fetchone()[0]
+                n_missing = d.execute(
+                    "SELECT COUNT(*) FROM docs d LEFT JOIN vecs v ON v.id=d.id WHERE v.id IS NULL"
+                ).fetchone()[0]
+                n_orphan = d.execute(
+                    "SELECT COUNT(*) FROM vecs v LEFT JOIN docs d ON d.id=v.id WHERE d.id IS NULL"
+                ).fetchone()[0]
+                line("vectors", "%d rows, %d missing, %d orphan" % (n_vec, n_missing, n_orphan),
+                     (n_missing == 0 and n_orphan == 0) if has_meta else None)
+                if has_meta and meta_count != n_vec:
+                    line("embed count", "meta %s != vecs %s" % (meta_count, n_vec), False)
+            else:
+                line("vectors", "no vecs table (semantic index not built)", None)
+
+            if has_meta and (meta_chunk != CHUNK or meta_overlap != OVERLAP):
+                line("embed chunking", "index %s/%s != current %s/%s"
+                     % (meta_chunk, meta_overlap, CHUNK, OVERLAP), False)
+            fp = _model_fingerprint()
+            if has_meta and fp and meta_sha and meta_sha != fp["sha256"]:
+                line("embed model", "index sha != current model", False)
+
+            n_dup = d.execute(
+                "SELECT COUNT(*) FROM (SELECT path, chunk_no FROM docs "
+                "GROUP BY path, chunk_no HAVING COUNT(*) > 1)"
+            ).fetchone()[0]
+            line("duplicate chunks", n_dup, n_dup == 0)
+
+            paths = [r[0] for r in d.execute("SELECT DISTINCT path FROM docs")]
+            missing_paths = [p for p in paths if not os.path.exists(p)]
+            sample = "; ".join(os.path.basename(p) for p in missing_paths[:3])
+            line("missing source files", "%d / %d%s" % (
+                len(missing_paths), len(paths), (" (" + sample + ")") if missing_paths else ""), None)
+            d.close()
+        except Exception as e:
+            line("deep checks", repr(e)[:80], False)
+
+        files = _backup_files()
+        if files:
+            bp = os.path.join(BACKUP_DIR, files[0])
+            try:
+                with gzip.open(bp, "rb") as f:
+                    head = f.read(16)
+                line("newest backup", "readable (%s)" % files[0], head.startswith(b"SQLite format 3"))
+            except Exception as e:
+                line("newest backup", "unreadable: %s" % repr(e)[:50], False)
+        wal = DB_PATH + "-wal"
+        if os.path.exists(wal) and os.path.getsize(wal) > 64 * 1024 * 1024:
+            line("wal size", "%.0f MB (large; run PRAGMA wal_checkpoint)" % (os.path.getsize(wal) / 1048576.0),
+                 False)
+
     print("-" * 66)
     print("RESULT:", "HEALTHY" if ok else "ISSUES FOUND")
     return 0 if ok else 1
+
+
+def _inbox_unindexed(c):
+    """Count markdown notes under inbox/<project> that are not in docs yet."""
+    if not os.path.isdir(INBOX_DIR):
+        return 0
+    indexed = set()
+    try:
+        for (p,) in c.execute("SELECT DISTINCT path FROM docs WHERE path LIKE 'inbox%'"):
+            indexed.add(os.path.normcase(os.path.abspath(p)))
+    except sqlite3.Error:
+        pass
+    n = 0
+    for root, dirs, files in os.walk(INBOX_DIR):
+        dirs[:] = [x for x in dirs if not x.startswith(("_", "."))]
+        for fn in files:
+            if not fn.lower().endswith(".md"):
+                continue
+            fp = os.path.normcase(os.path.abspath(os.path.join(root, fn)))
+            if fp not in indexed:
+                n += 1
+    return n
+
+
+def cmd_status(a):
+    """One-screen health summary; --json for CI and tooling."""
+    info = {"home": AI_KB_HOME, "db": DB_PATH}
+    c = None
+    try:
+        if os.path.exists(DB_PATH):
+            c = db()
+            info["docs"] = c.execute("SELECT COUNT(*) FROM docs").fetchone()[0]
+            info["files"] = c.execute("SELECT COUNT(DISTINCT path) FROM docs").fetchone()[0]
+            info["projects"] = {
+                p: n for p, n in c.execute(
+                    "SELECT project, COUNT(*) FROM docs GROUP BY project ORDER BY COUNT(*) DESC")
+            }
+            tabs = {r[0] for r in c.execute("SELECT name FROM sqlite_master WHERE type='table'")}
+            if "vecs" in tabs:
+                info["vectors"] = c.execute("SELECT COUNT(*) FROM vecs").fetchone()[0]
+            else:
+                info["vectors"] = 0
+            if "embed_meta" in tabs:
+                row = c.execute("SELECT name, created_at, dim, count FROM embed_meta WHERE id=1").fetchone()
+                if row:
+                    info["embed_meta"] = {"name": row[0], "created_at": row[1], "dim": row[2], "count": row[3]}
+            info["inbox_unindexed"] = _inbox_unindexed(c)
+        else:
+            info["docs"] = info["files"] = 0
+            info["projects"] = {}
+            info["vectors"] = 0
+            info["inbox_unindexed"] = 0
+    except Exception as e:
+        info["error"] = repr(e)[:160]
+    finally:
+        if c is not None:
+            c.close()
+
+    info["db_bytes"] = os.path.getsize(DB_PATH) if os.path.exists(DB_PATH) else 0
+    wal = DB_PATH + "-wal"
+    info["wal_bytes"] = os.path.getsize(wal) if os.path.exists(wal) else 0
+    ok_model, why_model = _semantic_available()
+    info["model"] = {"ok": bool(ok_model), "reason": why_model}
+    files = _backup_files()
+    newest_age = None
+    if files:
+        newest_age = (time.time() - os.path.getmtime(os.path.join(BACKUP_DIR, files[0]))) / 3600
+    info["backup"] = {"files": len(files), "newest_age_h": None if newest_age is None else round(newest_age, 1)}
+    info["backup_lock"] = os.path.exists(os.path.join(BACKUP_DIR, ".backup.lock"))
+
+    if getattr(a, "json", False):
+        print(json.dumps(info, ensure_ascii=False, indent=2))
+        return 0
+
+    def mb(n):
+        return "%.1f MB" % (n / 1048576.0)
+
+    docs = info.get("docs", 0)
+    vecs = info.get("vectors", 0)
+    pct = (100.0 * vecs / docs) if docs else 0.0
+    print("ai-kb status")
+    print("  home          : %s" % AI_KB_HOME)
+    print("  db            : %s  wal %s" % (mb(info["db_bytes"]), mb(info["wal_bytes"])))
+    print("  documents     : %d chunks / %d files" % (docs, info.get("files", 0)))
+    if info.get("projects"):
+        top = ", ".join("%s %d" % (k, v) for k, v in list(info["projects"].items())[:6])
+        print("  projects      : %s" % top)
+    print("  vectors       : %d / %d (%.1f%%)" % (vecs, docs, pct))
+    m = info["model"]
+    print("  model         : %s" % ("ready" if m["ok"] else "missing — " + m["reason"]))
+    b = info["backup"]
+    print("  backups       : %d files%s" % (
+        b["files"], "" if b["newest_age_h"] is None else ", newest %.1fh ago" % b["newest_age_h"]))
+    print("  inbox         : %d unindexed note(s)" % info["inbox_unindexed"])
+    print("  backup lock   : %s" % ("present" if info["backup_lock"] else "none"))
+    if info.get("error"):
+        print("  error         : %s" % info["error"])
+    return 0
 
 
 def cmd_model(a):
@@ -1798,7 +1969,12 @@ def main():
     p.set_defaults(func=cmd_backups)
 
     p = sub.add_parser("doctor")
+    p.add_argument("--deep", action="store_true", help="check FTS/vectors/duplicates/missing sources/backup")
     p.set_defaults(func=cmd_doctor)
+
+    p = sub.add_parser("status")
+    p.add_argument("--json", action="store_true", help="machine-readable summary")
+    p.set_defaults(func=cmd_status)
 
     p = sub.add_parser("restore")
     p.add_argument("file")
@@ -1806,7 +1982,7 @@ def main():
     p.set_defaults(func=cmd_restore)
 
     a = ap.parse_args()
-    a.func(a)
+    sys.exit(a.func(a) or 0)
 
 
 if __name__ == "__main__":

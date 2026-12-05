@@ -6,6 +6,8 @@ All notable changes to this project are documented here. The format follows [Kee
 
 ### Added
 
+- `status` command (and `--json`) for a one-screen summary of data directory, database/WAL size, documents, projects, vector coverage, embedding model, backups, and unindexed inbox notes.
+- `doctor --deep`: checks FTS row parity, missing/orphan vectors, embedding metadata drift, duplicate chunks, missing source files, WAL size, and newest-backup readability. `doctor` now exits non-zero when issues are found, so it can gate CI.
 - Natural Chinese queries without spaces: hybrid search falls back to CJK bigram terms when the literal phrase misses, and boosts the result carrying the query's only matching 4-character phrase (gated to how-to questions such as 怎么/如何).
 - Zero-setup semantic search: `kb.py model` downloads the BGE-small-zh ONNX bundle from a GitHub Release and verifies SHA256; the DSH plugin runs this on first activation, so embeddings work without manual files.
 

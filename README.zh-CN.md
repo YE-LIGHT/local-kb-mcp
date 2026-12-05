@@ -69,7 +69,9 @@ python kb.py search "换一种说法的查询" --semantic
 
 # 5) 概览、自检、备份与恢复
 python kb.py overview
+python kb.py status
 python kb.py doctor
+python kb.py doctor --deep
 python kb.py backup
 python kb.py backups
 python kb.py restore kb-20260101-120000.db.gz
