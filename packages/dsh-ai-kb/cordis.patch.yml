@@ -1,6 +1,6 @@
 - insert:
     - id: ai-kb-host
-      name: 'dsh-ai-kb'
+      name: 'dsh-local-kb-host'
       config:
         dataDir: ''
         pythonPath: ''
