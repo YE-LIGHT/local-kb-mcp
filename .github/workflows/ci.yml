@@ -55,6 +55,9 @@ jobs:
       - name: freshness ranking test
         run: python eval/test_freshness.py
 
+      - name: import regression (docx)
+        run: python eval/test_import.py
+
       - name: stats
         run: python kb.py stats
 

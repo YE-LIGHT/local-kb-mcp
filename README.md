@@ -57,6 +57,8 @@ python kb.py init
 # 2) Import documents into project partitions
 python kb.py add notes ./my-notes/
 python kb.py add papers ./pdfs-text/
+python kb.py import notes https://example.com/article
+python kb.py import notes ./report.docx
 
 # 3) Search
 python kb.py search "keyword another-term" -k 5

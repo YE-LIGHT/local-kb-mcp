@@ -57,6 +57,8 @@ python kb.py init
 # 2) 按项目分区导入资料
 python kb.py add notes ./my-notes/
 python kb.py add papers ./pdfs-text/
+python kb.py import notes https://example.com/article
+python kb.py import notes ./report.docx
 
 # 3) 检索
 python kb.py search "关键词 另一个词" -k 5

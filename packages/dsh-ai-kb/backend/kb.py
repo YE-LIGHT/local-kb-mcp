@@ -22,6 +22,7 @@ import shutil
 import sqlite3
 import sys
 import time
+import urllib.request
 
 # ---- 路径配置（可移植：不含任何用户私有路径）----
 # AI_KB_HOME   数据目录；默认＝本脚本所在目录
@@ -30,7 +31,8 @@ import time
 AI_KB_HOME = (os.environ.get("AI_KB_HOME") or "").strip() or os.path.dirname(os.path.abspath(__file__))
 DB_PATH = os.path.join(AI_KB_HOME, "kb.db")
 INBOX_DIR = os.path.join(AI_KB_HOME, "inbox")   # 沉淀收件箱：inbox\<项目>\*.md，kb.py sync 扫描
-TEXT_EXT = {".md", ".txt", ".markdown", ".json", ".py", ".yaml", ".yml", ".csv", ".log", ".html", ".htm"}
+IMPORTS_DIR = os.path.join(AI_KB_HOME, "imports")  # 网页导入的正文快照
+TEXT_EXT = {".md", ".txt", ".markdown", ".json", ".py", ".yaml", ".yml", ".csv", ".log", ".html", ".htm", ".docx", ".pdf"}
 SKIP_DIRS = {".git", "node_modules", "__pycache__", ".venv", "venv",
              "build", "dist", "target", "coverage"}
 CHUNK = int((os.environ.get("AI_KB_CHUNK") or "480").strip() or 480)
@@ -66,11 +68,66 @@ def db():
     return c
 
 
+def read_docx(fp):
+    """Extract paragraphs from a .docx without third-party dependencies."""
+    import zipfile
+    import xml.etree.ElementTree as ET
+    try:
+        with zipfile.ZipFile(fp) as z:
+            xml = z.read("word/document.xml")
+    except (OSError, KeyError, zipfile.BadZipFile):
+        return None
+    ns = "{http://schemas.openxmlformats.org/wordprocessingml/2006/main}"
+    try:
+        root = ET.fromstring(xml)
+    except ET.ParseError:
+        return None
+    paras = []
+    for p in root.iter(ns + "p"):
+        text = "".join(t.text or "" for t in p.iter(ns + "t"))
+        if text.strip():
+            paras.append(text)
+    return "\n\n".join(paras)
+
+
+def read_pdf(fp):
+    """Extract text from a .pdf when pypdf is installed; otherwise skip."""
+    try:
+        from pypdf import PdfReader
+    except ImportError:
+        print("  skip(pdf) %s — install optional dependency: pip install pypdf" % os.path.basename(fp))
+        return None
+    try:
+        reader = PdfReader(fp)
+        pages = [(p.extract_text() or "") for p in reader.pages]
+    except Exception as e:
+        print("  skip(pdf) %s — %s" % (os.path.basename(fp), repr(e)[:60]))
+        return None
+    return "\n\n".join(p for p in pages if p.strip())
+
+
+def html_to_text(html):
+    """Turn a fetched HTML page into readable paragraphs (stdlib only)."""
+    import html as _html
+    h = re.sub(r"(?is)<(script|style|noscript|svg)[^>]*>.*?</\1>", " ", html or "")
+    h = re.sub(r"(?i)<br\s*/?>|</(p|div|li|tr|h[1-6]|section|article)>", "\n", h)
+    h = re.sub(r"(?s)<[^>]+>", " ", h)
+    h = _html.unescape(h).replace("\xa0", " ")
+    lines = [re.sub(r"[ \t]+", " ", ln).strip() for ln in h.splitlines()]
+    lines = [ln for ln in lines if ln]
+    return "\n\n".join(lines)
+
+
 def read_text(fp):
     """Read a text file robustly: strip NULs, skip binaries, fall back GBK.
 
     Returns None when the file looks binary (should be skipped).
     """
+    ext = os.path.splitext(fp)[1].lower()
+    if ext == ".docx":
+        return read_docx(fp)
+    if ext == ".pdf":
+        return read_pdf(fp)
     try:
         raw = open(fp, "rb").read()
     except OSError:
@@ -185,6 +242,77 @@ def cmd_add(a):
     print("\nimported: %d files, %d chunks (skipped unchanged: %d)" % (total_files, total_chunks, skipped))
     if total_files:
         _auto_backup_if_stale(background=False)
+
+
+def _slug(text, limit=48):
+    s = re.sub(r"[^\w\u4e00-\u9fff-]+", "-", text or "").strip("-")
+    return (s[:limit].strip("-") or "import")
+
+
+def _tls_fallback_context():
+    """Build a verifying TLS context from certifi, then the OS store, then unverified."""
+    import ssl
+    try:
+        import certifi
+        return ssl.create_default_context(cafile=certifi.where())
+    except ImportError:
+        pass
+    try:
+        import truststore
+        return truststore.SSLContext(ssl.PROTOCOL_TLS_CLIENT)
+    except Exception:
+        pass
+    print("warning: TLS certificate verification failed; retrying without verification")
+    return ssl._create_unverified_context()
+
+
+def _fetch_url(url, timeout=30):
+    """Fetch a URL, retrying with a CA bundle / OS trust store on TLS errors."""
+    import ssl
+    req = urllib.request.Request(url, headers={"User-Agent": "ai-kb/1.0"})
+    try:
+        return urllib.request.urlopen(req, timeout=timeout)
+    except Exception as e:
+        reason = getattr(e, "reason", e)
+        if not isinstance(reason, ssl.SSLCertVerificationError):
+            raise
+        ctx = _tls_fallback_context()
+        return urllib.request.urlopen(req, timeout=timeout, context=ctx)
+
+
+def cmd_import(a):
+    """Import a URL (HTML → markdown) or a local .docx/.pdf into a project."""
+    src = (a.source or "").strip()
+    title = (getattr(a, "title", "") or "").strip()
+    if re.match(r"^https?://", src, re.I):
+        import html as _html
+        try:
+            with _fetch_url(src) as r:
+                raw = r.read(10 * 1024 * 1024)
+                charset = r.headers.get_content_charset() or "utf-8"
+        except Exception as e:
+            print("fetch failed: %s" % repr(e)[:120])
+            return 1
+        page = raw.decode(charset, "ignore")
+        if not title:
+            m = re.search(r"(?is)<title[^>]*>(.*?)</title>", page)
+            title = _html.unescape(m.group(1)).strip() if m else src
+        body = html_to_text(page)
+        if not body.strip():
+            print("no readable text extracted from %s" % src)
+            return 1
+        outdir = os.path.join(IMPORTS_DIR, a.project)
+        os.makedirs(outdir, exist_ok=True)
+        out = os.path.join(outdir, "%s-%s.md" % (time.strftime("%Y-%m-%d"), _slug(title)))
+        with open(out, "w", encoding="utf-8") as f:
+            f.write("# %s\n\nSource: %s\n\n%s\n" % (title, src, body))
+        print("saved: %s" % out)
+        return cmd_add(argparse.Namespace(project=a.project, paths=[out]))
+    if not os.path.exists(src):
+        print("source not found: %s" % src)
+        return 1
+    return cmd_add(argparse.Namespace(project=a.project, paths=[src]))
+
 
 
 QUERY_SYNONYMS = {
@@ -1948,6 +2076,12 @@ def main():
     p.add_argument("project")
     p.add_argument("paths", nargs="+")
     p.set_defaults(func=cmd_add)
+
+    p = sub.add_parser("import")
+    p.add_argument("project")
+    p.add_argument("source", help="http(s) URL, or a local .docx/.pdf/.md path")
+    p.add_argument("--title", default="", help="override the extracted page title")
+    p.set_defaults(func=cmd_import)
 
     p = sub.add_parser("search")
     p.add_argument("query")
