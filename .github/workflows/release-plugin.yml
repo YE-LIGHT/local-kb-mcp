@@ -1,0 +1,29 @@
+name: Release plugin
+
+on:
+  push:
+    tags:
+      - 'plugin-v*'
+
+permissions:
+  contents: write
+
+jobs:
+  release:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+      - name: Pack
+        working-directory: packages/dsh-ai-kb
+        run: npm pack
+      - name: Create release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          tgz=$(ls packages/dsh-ai-kb/dsh-local-kb-host-*.tgz | head -1)
+          gh release create "$GITHUB_REF_NAME" "$tgz" \
+            --title "$GITHUB_REF_NAME" \
+            --notes "dsh-local-kb-host ${GITHUB_REF_NAME#plugin-v}: bundled CA, web/Word/PDF import, natural Chinese queries, zero-setup semantic search."
