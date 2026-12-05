@@ -8,7 +8,7 @@ export const inject = ['tools', 'systemPrompt'];
 const INSTRUCTIONS = `本机有一个可检索的本地资料库 ai-kb，按项目分区存放文档、交接记录、笔记与清单。工具：aikb_search / aikb_overview / aikb_stats / aikb_deposit / aikb_sync / aikb_rm。
 - 用户问本机项目的具体信息（配置、端口、命令、参数、文档内容、过去决定、清单）时，先 aikb_search；不确定库里有什么分区或主题时，先 aikb_overview 或 aikb_stats。
 - 用户给出明确文件路径，或问当前工作区/代码/服务的实时状态时，直接读文件或查状态，不要先检索；资料库是文档快照，与活文件冲突时以当前文件为准并说明差异。
-- query 用空格分隔的短关键词；默认 hybrid；需要精确字面匹配用 mode=keyword；换说法搜不到用 mode=semantic（嵌入模型缺失时会自动回退关键词）。
+- query 写自然短语即可（中文自动切二元组）；空格分隔更精确（OR 语义）；默认 hybrid；需要精确字面匹配用 mode=keyword；换说法搜不到用 mode=semantic（嵌入模型缺失时会自动回退关键词）。
 - 命中片段够回答就用；不够再读命中的源文件，不要通读大文件。没有命中就明确说“资料库里没有找到”，不要凭记忆编造。
 - 产出了可复用的操作步骤/命令/坑（不是结论、日志或验收记录）时，收尾用 aikb_deposit 存入对应分区，一次最多 2 篇，控制在 120 行/6KB；deposit 已自动入库，aikb_sync 只用于手写 inbox 文件；aikb_rm 只删 inbox 笔记并移到 _trash。
 - 空库首次 deposit 可以创建第一个分区；之后分区名必须是已有的，避免拼写错误。`;
@@ -180,7 +180,7 @@ export function apply(ctx, config = {}) {
       additionalProperties: false,
       required: ['query'],
       properties: {
-        query: { type: 'string', description: 'A few space-separated keywords; Chinese terms should also be separated by spaces.' },
+        query: { type: 'string', description: 'A natural short phrase; Chinese is segmented automatically. Spaces separate terms and mean OR; use them for precise multi-term queries.' },
         project: { type: 'string', description: 'Optional partition name, e.g. one shown by aikb_stats.' },
         k: { type: 'integer', minimum: 1, maximum: 50, default: 5, description: 'Max excerpts.' },
         chars: { type: 'integer', minimum: 80, maximum: 4000, default: 700, description: 'Max excerpt characters per hit.' },
