@@ -184,7 +184,7 @@ On Windows, local overrides can be placed in `env.cmd` beside `launch.cmd`; keep
 
 Supported extensions: `.md`, `.txt`, `.markdown`, `.json`, `.py`, `.yaml`, `.yml`, `.csv`, `.log`, `.html`, and `.htm`, up to 8 MB per file. Convert PDFs, images, and Office documents to text before importing.
 
-- Keyword matching is literal and space-separated; split Chinese queries into meaningful terms.
+- Keyword matching is literal; queries without spaces fall back to Chinese bigram terms, so natural phrases work (space-separated terms are more precise).
 - Semantic search uses a general Chinese BGE model and may under-rank specialized terminology.
 - Search results include local absolute paths; sanitize them before sharing publicly.
 - WAL and `busy_timeout` allow concurrent readers/writers to queue safely, but very high write concurrency is not the target use case.
@@ -200,3 +200,4 @@ Supported extensions: `.md`, `.txt`, `.markdown`, `.json`, `.py`, `.yaml`, `.yml
 ## License
 
 MIT — see [LICENSE](LICENSE).
+

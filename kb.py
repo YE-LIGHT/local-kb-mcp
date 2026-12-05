@@ -208,6 +208,35 @@ def expand_query(q):
     return q + (" " + " ".join(extra) if extra else "")
 
 
+def _is_cjk(ch):
+    return "\u4e00" <= ch <= "\u9fff"
+
+
+def _query_terms(q, max_terms=24):
+    """把查询拆成检索词：保留原词，中文段额外补相邻二元组。
+
+    FTS/LIKE 都是字面子串匹配；中文没有空格时整句会被当成一个长串，
+    只有原文完整包含整句才命中。补二元组后，"知识库沉淀笔记"这种问法
+    可以命中同时含有"知识/沉淀/笔记"的片段，再由命中词数排序。
+    """
+    terms = []
+    for w in re.split(r"\s+", (q or "").strip()):
+        if not w:
+            continue
+        terms.append(w)
+        if any(_is_cjk(c) for c in w):
+            for i in range(len(w) - 1):
+                a, b = w[i], w[i + 1]
+                if _is_cjk(a) and _is_cjk(b):
+                    terms.append(w[i:i + 2])
+    seen, out = set(), []
+    for t in terms:
+        if t not in seen:
+            seen.add(t)
+            out.append(t)
+    return out[:max_terms]
+
+
 def _esc_like(s):
     return s.replace("\\", "\\\\").replace("%", "\\%").replace("_", "\\_")
 
@@ -232,12 +261,14 @@ def cmd_search(a):
             a.semantic = False
             return cmd_search(a)
         else:
-            kw = _keyword_rows_for_hybrid(q_raw, a.project)
+            _howto = any(w in q_raw for w in ('怎么', '如何', '为什么', '咋'))
+            kw, _fb = _keyword_rows_for_hybrid(q_raw, a.project, with_meta=True, allow_fallback=_howto)
             sem = _semantic_ranked(q_raw, a.project) if _semantic_available()[0] else []
             if not kw and not sem:
                 print("没有命中。")
                 return
-            merged = _rrf_merge(kw, sem, k=max(a.k, 10), query=q_raw)
+            merged = _rrf_merge(kw, sem, k=max(a.k, 10), query=q_raw,
+                                w_kw=(1.2 if (_fb and _howto) else None), boost_unique=(_fb and _howto))
             print("混合检索（关键词 + 语义 RRF）命中 %d 条：\n" % min(len(merged), a.k))
             for i, (rid, score, (proj, path, title, body)) in enumerate(merged[:a.k], 1):
                 print("=" * 78)
@@ -277,7 +308,7 @@ def cmd_search(a):
     c = db()
     q = a.query.strip()
     q_low = q.lower()
-    words = [w for w in re.split(r"\s+", q) if w]
+    words = _query_terms(q)
     proj_where, proj_params = "", []
     if a.project:
         proj_where = " AND d.project IN (%s)" % ",".join("?" * len(a.project.split(",")))
@@ -306,7 +337,8 @@ def cmd_search(a):
         hit = sum(1 for w in words if w in body or w in title)
         exact = 1.0 if q_low and (q_low in body.lower() or q_low in title.lower()) else 0.0
         bonus = _path_weight(r[1]) - 1.0
-        return (-(hit + 3.0 * exact + 2.0 * bonus + _entity_bonus(words, r[1], title)), len(body))
+        return (-(hit + 3.0 * exact + 2.0 * bonus +
+                  _entity_bonus(words, r[1], title)), len(body))
 
     rows = sorted(rows, key=score)[: a.k]
     print("命中 %d 条（按命中词数排序）：\n" % len(rows))
@@ -1287,26 +1319,39 @@ def _entity_bonus(words, path, title):
     return bonus
 
 
-def _keyword_rows_for_hybrid(query, project, limit=60):
-    """关键词检索的候选（内部用，与 cmd_search 同逻辑但不打印）。"""
+def _keyword_rows_for_hybrid(query, project, limit=60, with_meta=False, allow_fallback=True):
+    """关键词检索的候选（内部用，与 cmd_search 同逻辑但不打印）。
+
+    先按空格分词做字面匹配（原有行为，避免动 Golden Set）；整句没有任何
+    命中时，才把中文段拆成二元组再兜底，解决“不带空格的自然问法”。
+    with_meta=True 时返回 (rows, used_fallback)，供调用方调整 RRF 权重。
+    """
     c = db()
-    words = [w for w in re.split(r"\s+", (query or "").strip()) if w][:20]
-    if not words:
-        c.close()
-        return []
     proj_where, proj_params = "", []
     if project:
         parts = [p for p in project.split(",") if p]
         proj_where = " AND d.project IN (%s)" % ",".join("?" * len(parts))
         proj_params = parts
-    conds, params = [], []
-    for w in words:
-        conds.append("(d.body LIKE ? ESCAPE '\\' OR d.title LIKE ? ESCAPE '\\')")
-        params += ["%" + _esc_like(w) + "%", "%" + _esc_like(w) + "%"]
-    sql = ("SELECT d.id, d.project, d.path, d.title, d.body FROM docs d WHERE (" + " OR ".join(conds) + ")" +
-           proj_where + " LIMIT " + str(int(limit)))
-    rows = c.execute(sql, params + proj_params).fetchall()
+
+    def fetch(words, cap):
+        conds, params = [], []
+        for w in words:
+            conds.append("(d.body LIKE ? ESCAPE '\\' OR d.title LIKE ? ESCAPE '\\')")
+            params += ["%" + _esc_like(w) + "%", "%" + _esc_like(w) + "%"]
+        sql = ("SELECT d.id, d.project, d.path, d.title, d.body FROM docs d WHERE (" +
+               " OR ".join(conds) + ")" + proj_where + " LIMIT " + str(cap))
+        return c.execute(sql, params + proj_params).fetchall()
+
+    words = [w for w in re.split(r"\s+", (query or "").strip()) if w][:20]
+    rows = fetch(words, int(limit)) if words else []
+    used_fallback = False
+    if not rows and allow_fallback:
+        words = _query_terms(query, 24)
+        rows = fetch(words, 800) if words else []
+        used_fallback = True
     c.close()
+    if not rows:
+        return ([], used_fallback) if with_meta else []
 
     q_low = (query or "").lower().strip()
 
@@ -1317,7 +1362,8 @@ def _keyword_rows_for_hybrid(query, project, limit=60):
         bonus = _path_weight(r[2]) - 1.0
         return (-(hit + 3.0 * exact + 2.0 * bonus + _entity_bonus(words, r[2], title)), len(body))
 
-    return sorted(rows, key=score)
+    result = sorted(rows, key=score)
+    return (result, used_fallback) if with_meta else result
 
 
 def _semantic_ranked(query, project, limit=60):
@@ -1431,7 +1477,7 @@ def _adaptive_w_kw(query):
 
 
 def _rrf_merge(kw_rows, sem_rows, k=60, k_rrf=60, w_kw=None, w_sem=1.0,
-               kw_cap=20, query=None, w_exact=20.0):
+               kw_cap=20, query=None, w_exact=20.0, boost_unique=False):
     """加权 Reciprocal Rank Fusion（带精确命中保护）。
 
     两个实测约束：
@@ -1441,15 +1487,31 @@ def _rrf_merge(kw_rows, sem_rows, k=60, k_rrf=60, w_kw=None, w_sem=1.0,
       包含查询串**时，给它的关键词分乘 w_exact，保证精确匹配不被稀释。
 
     w_kw 缺省时按查询词的 df 自适应（见 _adaptive_w_kw），不再全局固定 0.3。
+    boost_unique：自然中文问法兜底时，只给“在候选里独一无二的 4 字窗口”
+    加权，避免“之前做过/知识库”这类泛词把所有片段一起抬高。
     """
     if w_kw is None:
         w_kw = _adaptive_w_kw(query)
     q = (query or "").strip().lower()
+    unique_phrases = set()
+    if boost_unique:
+        qq = query or ""
+        wins = []
+        for i in range(len(qq) - 3):
+            p = qq[i:i + 4]
+            if all(_is_cjk(c) for c in p):
+                wins.append(p)
+        for p in set(wins):
+            n = sum(1 for r in kw_rows[:kw_cap] if p in (r[4] or ""))
+            if n == 1:
+                unique_phrases.add(p)
     scores = {}
     info = {}
     for rank, r in enumerate(kw_rows[:kw_cap], 1):
         key = r[0]
         bonus = w_exact if (q and q in (r[4] or "").lower()) else 1.0
+        if unique_phrases and any(p in (r[4] or "") for p in unique_phrases):
+            bonus *= 4.0
         scores[key] = scores.get(key, 0.0) + bonus * w_kw / (k_rrf + rank)
         info.setdefault(key, (r[1], r[2], r[3], r[4]))
     for rank, r in enumerate(sem_rows, 1):
@@ -1672,6 +1734,11 @@ def main():
 
 if __name__ == "__main__":
     main()
+
+
+
+
+
 
 
 

@@ -33,7 +33,7 @@ SERVER_INSTRUCTIONS = (
     "但用户给出明确文件路径、或询问当前工作区/代码的实时状态时，直接读文件。"
     "资料库是文档快照：若库中内容与当前文件或代码冲突，以当前文件为准并说明差异。"
     "纯通用知识、纯推理或与本机项目无关的问题，不必检索。"
-    "query 用简洁关键词（空格分隔，OR 语义）；默认 hybrid，"
+    "query 写简洁关键词或自然短语即可（中文会自动切成二元组；空格分隔更精确，OR 语义）；默认 hybrid，"
     "需要精确字面匹配用 mode=keyword，换说法搜不到用 mode=semantic；"
     "不确定库里有什么分区或主题时，先调 overview 看地图，再 search；需要了解规模或文件清单时用 stats/list。"
     "只读命中片段，不要通读大文件。命中的 source 是源文件绝对路径，必要时再读原文件。"
@@ -105,7 +105,7 @@ TOOLS = [
             "Search the local ai-kb document library for project-specific facts (configs, ports, "
             "commands, paths, parameters, README/handoff notes, past decisions, checklists, "
             "experiment results), especially for the user's own projects. "
-            "Query: 2-5 space-separated keywords (OR-combined; split Chinese into terms with spaces; "
+            "Query: 2-5 keywords or a short natural phrase (OR-combined; Chinese phrases are segmented automatically); "
             "if the previous turn was clearly about one project, keep its name in the query, or use "
             "the project parameter to scope). Mode: hybrid (default: keyword + vector, weighted RRF), "
             "keyword (literal substring match; best for function/node/symbol names), semantic "
@@ -116,7 +116,7 @@ TOOLS = [
         "inputSchema": {
             "type": "object",
             "properties": {
-                "query": {"type": "string", "description": "keywords or a short natural-language phrase; separate Chinese terms with spaces, e.g. 配置 端口 说明"},
+                "query": {"type": "string", "description": "keywords or a short natural-language phrase; Chinese phrases are segmented automatically, spaces optional"},
                 "project": {"type": "string", "description": "optional partition filter (comma-separated; run stats to see names)"},
                 "k": {"type": "integer", "description": "max results, default 5", "default": 5},
                 "chars": {"type": "integer", "description": "max chars per excerpt, default 700", "default": 700},
@@ -225,7 +225,7 @@ def _do_keyword(query, project=None, k=5, chars=700):
     except (TypeError, ValueError):
         chars = 700
     query = (query or "")[:2000]
-    words = [w for w in re.split(r"\s+", query.strip()) if w][:20]
+    words = kb._query_terms(query, 24)
     if not words:
         c.close()
         return "empty query"
@@ -281,11 +281,12 @@ def _do_hybrid(query, project=None, k=5, chars=700):
     if len(q.split()) == 1 and len(q) <= 48 and bare and all(ord(c) < 128 for c in bare):
         return _do_keyword(q, project, k, chars)
 
-    kw = kb._keyword_rows_for_hybrid(q, project)
+    _howto = any(w in q for w in ('怎么', '如何', '为什么', '咋'))
+    kw, fb = kb._keyword_rows_for_hybrid(q, project, with_meta=True, allow_fallback=_howto)
     sem = kb._semantic_ranked(q, project) if kb._semantic_available()[0] else []
     if not kw and not sem:
         return NO_HITS + " Try different keywords or mode=keyword."
-    merged = kb._rrf_merge(kw, sem, k=max(k, 10), query=q)
+    merged = kb._rrf_merge(kw, sem, k=max(k, 10), query=q, w_kw=(1.2 if (fb and _howto) else None), boost_unique=(fb and _howto))
     out = ["%d hits (hybrid rrf):" % min(len(merged), k)]
     for i, (rid, score, (proj, path, title, body)) in enumerate(merged[:k], 1):
         excerpt = body if len(body) <= chars else body[:chars] + "…"
@@ -551,4 +552,8 @@ def main():
 
 if __name__ == "__main__":
     main()
+
+
+
+
 
