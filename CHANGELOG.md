@@ -18,6 +18,10 @@ All notable changes to this project are documented here. The format follows [Kee
 - Inbox notes get a small freshness boost in ranking (≤7 days ×1.15, ≤30 days ×1.08, ≤90 days ×1.03; other paths unchanged), so newly deposited notes are not buried by old checklists.
 - README notes that natural phrases work and space-separated terms remain more precise.
 
+### Fixed
+
+- `kb.py` falls back to read-only queries when the current process cannot write to the data directory (for example, a `workspace-write` sandbox): read commands keep working, write commands exit with an actionable message, and `doctor` reports the access mode.
+
 ## [1.2.1] - 2026-12-04
 
 ### Added

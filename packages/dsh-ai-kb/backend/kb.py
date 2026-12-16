@@ -22,6 +22,7 @@ import shutil
 import sqlite3
 import sys
 import time
+import urllib.parse
 import urllib.request
 
 # ---- 路径配置（可移植：不含任何用户私有路径）----
@@ -39,17 +40,67 @@ CHUNK = int((os.environ.get("AI_KB_CHUNK") or "480").strip() or 480)
 OVERLAP = int((os.environ.get("AI_KB_OVERLAP") or "80").strip() or 80)
 
 
-def db():
+_DB_READONLY = False        # True = 当前进程对库无写权限，db() 返回只读降级连接
+_DB_READONLY_NOTE = False   # 只读降级提示每个进程只打一次
+
+
+def _db_uri(immutable=False):
+    """把 DB_PATH 编成 SQLite file: URI（Windows 反斜杠转正斜杠并百分号转义）。"""
+    p = os.path.abspath(DB_PATH).replace("\\", "/")
+    uri = "file:" + urllib.parse.quote(p, safe="/:") + "?mode=ro"
+    return uri + "&immutable=1" if immutable else uri
+
+
+def _db_readonly():
+    """无写权限（如 workspace-write 沙箱）时的只读降级，只供查询。
+
+    先试普通 mode=ro：WAL 库需要可写的 -shm，沙箱里通常会失败；
+    再试 immutable=1：跳过锁/共享内存，直接读主库文件（静置时即完整快照）。
+    有未合并的 -wal 内容时绝不 immutable（会漏读），直接报错。
+    """
+    global _DB_READONLY, _DB_READONLY_NOTE
+    try:
+        c = sqlite3.connect(_db_uri(), uri=True, timeout=30)
+        c.execute("SELECT COUNT(*) FROM sqlite_master").fetchone()
+    except sqlite3.Error as first_err:
+        wal = DB_PATH + "-wal"
+        if os.path.exists(wal) and os.path.getsize(wal) > 0:
+            raise sqlite3.OperationalError(
+                "kb.db 只读打开失败（-wal 未合并，普通只读连接被拒）：%r" % (first_err,))
+        try:
+            c = sqlite3.connect(_db_uri(immutable=True), uri=True, timeout=30)
+            c.execute("SELECT COUNT(*) FROM sqlite_master").fetchone()
+        except sqlite3.Error:
+            raise first_err
+    _DB_READONLY = True
+    if not _DB_READONLY_NOTE:
+        _DB_READONLY_NOTE = True
+        try:
+            sys.stderr.write("（kb.py：当前进程对 %s 无写权限，已切换为只读查询；写入请用 aikb_* Host 工具）\n"
+                             % AI_KB_HOME)
+            sys.stderr.flush()
+        except Exception:
+            pass
+    return c
+
+
+def _no_write_access(e):
+    msg = str(e).lower()
+    return any(s in msg for s in ("unable to open database file", "readonly", "read-only", "read only"))
+
+
+def _db_rw():
     os.makedirs(os.path.dirname(DB_PATH), exist_ok=True)
     # timeout = busy_timeout：多进程并发写时排队等待而不是立刻报 "database is locked"
     c = sqlite3.connect(DB_PATH, timeout=30)
     try:
-        c.execute("PRAGMA journal_mode=WAL")   # 读写不互斥，跨进程并发更稳
-        c.execute("PRAGMA busy_timeout=30000")
-        c.execute("PRAGMA synchronous=NORMAL")
-    except sqlite3.Error:
-        pass
-    c.execute("""CREATE TABLE IF NOT EXISTS docs(
+        try:
+            c.execute("PRAGMA journal_mode=WAL")   # 读写不互斥，跨进程并发更稳
+            c.execute("PRAGMA busy_timeout=30000")
+            c.execute("PRAGMA synchronous=NORMAL")
+        except sqlite3.Error:
+            pass
+        c.execute("""CREATE TABLE IF NOT EXISTS docs(
         id INTEGER PRIMARY KEY AUTOINCREMENT,
         project TEXT NOT NULL,
         path TEXT NOT NULL,
@@ -60,12 +111,27 @@ def db():
         mtime REAL,
         added REAL
     )""")
-    c.execute("""CREATE VIRTUAL TABLE IF NOT EXISTS docs_fts USING fts5(
+        c.execute("""CREATE VIRTUAL TABLE IF NOT EXISTS docs_fts USING fts5(
         title, body, content='docs', content_rowid='id', tokenize='trigram')""")
-    c.execute("CREATE INDEX IF NOT EXISTS idx_docs_project ON docs(project)")
-    c.execute("CREATE INDEX IF NOT EXISTS idx_docs_path ON docs(path)")
-    c.commit()
-    return c
+        c.execute("CREATE INDEX IF NOT EXISTS idx_docs_project ON docs(project)")
+        c.execute("CREATE INDEX IF NOT EXISTS idx_docs_path ON docs(path)")
+        c.commit()
+        return c
+    except BaseException:
+        try:
+            c.close()
+        except Exception:
+            pass
+        raise
+
+
+def db():
+    try:
+        return _db_rw()
+    except sqlite3.OperationalError as e:
+        if not _no_write_access(e):
+            raise   # 锁等待超时等真实故障照旧抛出，不静默降级成旧快照
+        return _db_readonly()
 
 
 def read_docx(fp):
@@ -960,6 +1026,10 @@ def cmd_backup(a):
     if not os.path.exists(DB_PATH):
         say("no database at %s" % DB_PATH)
         return
+    probe = db()   # 触发只读降级检测（沙箱里 backup 需要写 backup/ 与锁文件）
+    probe.close()
+    if _DB_READONLY:
+        raise PermissionError("只读降级模式下不能执行 backup（需要写权限）")
 
     # 清理上次被中断留下的临时文件（>1 小时）
     try:
@@ -1249,16 +1319,25 @@ def cmd_doctor(a):
     if os.path.exists(DB_PATH):
         size = os.path.getsize(DB_PATH) / 1048576
         try:
-            d = sqlite3.connect(DB_PATH, timeout=10)
+            d = db()
             n_docs = d.execute("SELECT COUNT(*) FROM docs").fetchone()[0]
             n_files = d.execute("SELECT COUNT(DISTINCT path) FROM docs").fetchone()[0]
             integrity = d.execute("PRAGMA integrity_check").fetchone()[0]
             jm = d.execute("PRAGMA journal_mode").fetchone()[0]
+            if _DB_READONLY and jm == "delete":
+                # immutable 只读连接把 journal_mode 报告成 delete；以库文件头为准
+                # （头 18/19 字节 = 2 表示 WAL 模式是持久化的）
+                with open(DB_PATH, "rb") as fh:
+                    head = fh.read(20)
+                if len(head) >= 20 and head[18] == 2 and head[19] == 2:
+                    jm = "wal"
             d.close()
             line("kb.db", "%.1f MB" % size)
             line("docs / files", "%d / %d" % (n_docs, n_files), n_docs > 0)
             line("integrity", integrity, integrity == "ok")
             line("journal_mode", jm)
+            if _DB_READONLY:
+                line("access mode", "read-only fallback (no write access; e.g. sandbox)", None)
         except Exception as e:
             line("kb.db readable", repr(e)[:60], False)
     else:
@@ -1304,7 +1383,7 @@ def cmd_doctor(a):
         print("-" * 66)
         print("deep checks")
         try:
-            d = sqlite3.connect(DB_PATH, timeout=10)
+            d = db()
             tabs = {r[0] for r in d.execute("SELECT name FROM sqlite_master WHERE type='table'")}
             n_docs = d.execute("SELECT COUNT(*) FROM docs").fetchone()[0]
             if "docs_fts" in tabs:
@@ -1677,6 +1756,45 @@ def _load_vectors(c):
     return ids, mat
 
 
+def _embed_meta_readonly(c):
+    """只读降级（沙箱）下的 _ensure_embed_meta：不建表/不迁移/不回填/不回写，只校验。"""
+    fp = _model_fingerprint()
+    if fp is None:
+        return False, "embedding 模型不存在：%s" % os.path.join(EMBED_DIR, "model.onnx"), None
+    cols = {r[1] for r in c.execute("PRAGMA table_info(embed_meta)")}
+    if not cols:
+        return False, "索引元数据缺失（先运行 kb.py embed）", fp
+    sel = ["name", "sha256", "dim", "count", "size", "mtime"]
+    if "chunk_size" in cols:
+        sel.append("chunk_size")
+    if "overlap" in cols:
+        sel.append("overlap")
+    row = c.execute("SELECT %s FROM embed_meta WHERE id = 1" % ", ".join(sel)).fetchone()
+    if row is None:
+        n_existing = c.execute("SELECT COUNT(*) FROM vecs").fetchone()[0]
+        if n_existing > 0:
+            # 与可写路径同语义：有向量无元数据时假定由当前模型/参数生成（只是不落盘回填）
+            return True, ("metadata missing; read-only fallback assumes %d existing vectors match current model"
+                          % n_existing), fp
+        return False, "索引元数据缺失（先运行 kb.py embed）", fp
+    idx_name, idx_sha, idx_dim, idx_count, idx_size, idx_mtime = row[:6]
+    idx_chunk = row[6] if "chunk_size" in cols else CHUNK
+    idx_overlap = row[7 if "chunk_size" in cols else 6] if "overlap" in cols else OVERLAP
+    if idx_dim != fp["dim"]:
+        return False, ("维度不匹配：索引 %s 维，当前模型 %s 维。旧向量全部失效，必须重建。"
+                       % (idx_dim, fp["dim"])), fp
+    if idx_chunk != CHUNK or idx_overlap != OVERLAP:
+        return False, ("分块参数已变更：索引按 chunk=%s/overlap=%s 建立，当前 chunk=%s/overlap=%s。"
+                       "切块边界变了，旧向量与新块不对应，必须重建。"
+                       % (idx_chunk, idx_overlap, CHUNK, OVERLAP)), fp
+    if idx_size != fp["size"] or idx_mtime != fp["mtime"]:
+        if idx_sha != fp["sha256"]:
+            return False, ("模型已变更：索引记录 %s…（%s），当前 %s…（%s）。向量空间不同，旧索引失效，必须重建。"
+                           % (str(idx_sha)[:12], idx_name, fp["sha256"][:12], fp["name"])), fp
+        # sha 相同、仅 size/mtime 变化：可写路径会回写元数据，只读降级跳过写
+    return True, "ok", fp
+
+
 def _ensure_embed_meta(c, rebuild_if_changed=False):
     """校验/写入索引元数据。返回 (ok, reason, info)。
 
@@ -1688,6 +1806,8 @@ def _ensure_embed_meta(c, rebuild_if_changed=False):
     rebuild_if_changed=True 时才清空旧向量（仅 kb.py embed 调用）；
     查询路径传 False，只会阻断、不会破坏数据。
     """
+    if _DB_READONLY:
+        return _embed_meta_readonly(c)
     c.execute("""CREATE TABLE IF NOT EXISTS embed_meta(
         id INTEGER PRIMARY KEY CHECK (id = 1),
         name TEXT, sha256 TEXT, dim INTEGER, count INTEGER,
@@ -2270,14 +2390,27 @@ def main():
     p.set_defaults(func=cmd_restore)
 
     a = ap.parse_args()
-    sys.exit(a.func(a) or 0)
+    try:
+        rc = a.func(a) or 0
+    except sqlite3.OperationalError as e:
+        if not (_DB_READONLY or _no_write_access(e)):
+            raise
+        sys.stderr.write(
+            "kb.py: 当前进程对 %s 无写权限（如 workspace-write 沙箱），该命令需要写入，已中止：%s\n"
+            "  读命令（stats/list/overview/search/status/doctor）可正常用；"
+            "写入请改用 aikb_* Host 工具，或在完全权限下运行。\n" % (AI_KB_HOME, e))
+        sys.exit(3)
+    except PermissionError as e:
+        sys.stderr.write(
+            "kb.py: 当前进程对 %s 无写权限（如 workspace-write 沙箱），该命令需要写入，已中止：%s\n"
+            "  读命令（stats/list/overview/search/status/doctor）可正常用；"
+            "写入请改用 aikb_* Host 工具，或在完全权限下运行。\n" % (AI_KB_HOME, e))
+        sys.exit(3)
+    sys.exit(rc)
 
 
 if __name__ == "__main__":
     main()
-
-
-
 
 
 
