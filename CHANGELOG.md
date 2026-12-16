@@ -6,6 +6,7 @@ All notable changes to this project are documented here. The format follows [Kee
 
 ### Added
 
+- DSH Host plugin: built-in read-only 「知识库」 viewer tab in the same `dsh-local-kb-host` package. It serves an overview, filterable file/chunk browsing with 80-chunk pagination for large files, and keyword/hybrid/semantic search with hit jumping through `/dsh-local-kb-host/api`; the viewer reuses the Host plugin's `dataDir`, `pythonPath`, bundled backend, and search model.
 - `import` command: fetch an `http(s)` page and save readable markdown under `imports/<project>/`, or import a local `.docx` / `.pdf`. `.docx` uses only the standard library; `.pdf` needs optional `pypdf`. Civitai model URLs are read through the public API; JSON-LD and Next.js `__NEXT_DATA__` payloads are extracted before falling back to plain HTML text.
 - `status` command (and `--json`) for a one-screen summary of data directory, database/WAL size, documents, projects, vector coverage, embedding model, backups, and unindexed inbox notes.
 - `doctor --deep`: checks FTS row parity, missing/orphan vectors, embedding metadata drift, duplicate chunks, missing source files, WAL size, and newest-backup readability. `doctor` now exits non-zero when issues are found, so it can gate CI.
@@ -89,6 +90,13 @@ All notable changes to this project are documented here. The format follows [Kee
 
 ## DSH Host plugin (npm `dsh-local-kb-host`)
 
+### 0.3.0 - 2026-12-16
+
+- Added the read-only 「知识库」 visualization view to the same package: overview, file/chunk browser (80 chunks per page), and search with hit jumping; no separate npm package, process, or port.
+- The viewer API is served at `/dsh-local-kb-host/api` on DSH's existing local web server and reuses `dataDir`, `pythonPath`, the bundled Python backend, and the search model.
+- Fixed `kb.py` read-only fallback for sandboxed/read-only data directories (already on `main`): read commands work without write access and write commands exit with an actionable message.
+- Package metadata, README, and plugin detail now describe the seven tools and the built-in viewer together.
+
 ### 0.1.2 - 2026-12-05
 
 - Renamed the npm package to `dsh-local-kb-host`; install with `dsh plugin add dsh-local-kb-host`.
@@ -99,6 +107,5 @@ All notable changes to this project are documented here. The format follows [Kee
 
 - First Host-plugin release (`plugin-v0.1.0`): bundled Python backend and JSON CLI.
 - Six tools: `aikb_search`, `aikb_overview`, `aikb_stats`, `aikb_deposit`, `aikb_sync`, and `aikb_rm`.
-
 
 

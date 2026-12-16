@@ -26,4 +26,4 @@ jobs:
           tgz=$(ls packages/dsh-ai-kb/dsh-local-kb-host-*.tgz | head -1)
           gh release create "$GITHUB_REF_NAME" "$tgz" \
             --title "$GITHUB_REF_NAME" \
-            --notes "dsh-local-kb-host ${GITHUB_REF_NAME#plugin-v}: bundled CA, web/Word/PDF import, natural Chinese queries, zero-setup semantic search."
+            --notes "dsh-local-kb-host ${GITHUB_REF_NAME#plugin-v}: bundled CA, web/Word/PDF import, natural Chinese queries, zero-setup semantic search, and a built-in read-only knowledge-base viewer (overview, paginated file/chunk browsing, search with hit jumping)."

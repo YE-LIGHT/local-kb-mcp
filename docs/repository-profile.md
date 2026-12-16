@@ -16,6 +16,7 @@
 
 | Tag | Title |
 |---|---|
+| `plugin-v0.3.0` | `dsh-local-kb-host 0.3.0 — Built-in read-only knowledge-base viewer / 内置只读可视化知识库` |
 | `plugin-v0.1.0` | `dsh-ai-kb 0.1.0 — Self-contained Host plugin / 自包含 Host 插件` |
 | `v1.2.0` | `v1.2.0 — Adaptive keyword weighting / 自适应关键词权重` |
 | `v1.1.0` | `v1.1.0 — Hybrid search and index safety / 混合检索与索引安全` |

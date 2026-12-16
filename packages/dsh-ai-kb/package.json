@@ -1,8 +1,8 @@
 {
   "name": "dsh-local-kb-host",
-  "version": "0.2.7",
+  "version": "0.3.0",
   "type": "module",
-  "description": "自包含本地知识库 Host 插件 / Self-contained local knowledge-base Host plugin with search, notes, and a bundled Python backend.",
+  "description": "自包含本地知识库 Host 插件：检索、沉淀笔记、内置只读可视化页与本机 Python 后端 / Self-contained local knowledge-base Host plugin with search, notes, a read-only viewer, and a bundled Python backend.",
   "keywords": [
     "deepseek-harness",
     "dsh",
@@ -14,14 +14,18 @@
   "main": "./index.js",
   "exports": {
     ".": "./index.js",
+    "./client": "./client.js",
     "./icon": "./icon.svg",
     "./locale/*.json": "./locale/*.json"
   },
   "files": [
     "LICENSE",
     "index.js",
+    "client.js",
+    "view-server.js",
     "backend/kb.py",
     "backend/kb_cli.py",
+    "backend/kb_search.py",
     "backend/cacert.pem",
     "cordis.patch.yml",
     "locale/*.json",
@@ -38,6 +42,9 @@
   "dsh": {
     "bundle": {
       "patch": "./cordis.patch.yml"
+    },
+    "client": {
+      "platform": "web"
     }
   },
   "engines": {
@@ -45,6 +52,5 @@
   },
   "license": "MIT"
 }
-
 
 

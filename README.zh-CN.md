@@ -163,11 +163,11 @@ Linux/macOS 可直接运行 `python3 <AI_KB_HOME>/kb_mcp.py`。启动器会依�
 
 ## 安装 DeepSeek Harness Host 插件
 
-自包含 Host 插件位于 [`packages/dsh-ai-kb`](packages/dsh-ai-kb/)，自带 Python 后端，不需要另外配置 MCP Server。
+自包含 Host 插件位于 [`packages/dsh-ai-kb`](packages/dsh-ai-kb/)，自带 Python 后端，不需要另外配置 MCP Server。同一个包还会在 DSH Web UI 增加只读「知识库」标签页：总览统计、支持大文件分页的文件/分块浏览，以及可跳转到命中块的检索。
 
 1. 从 npm 安装：`dsh plugin add dsh-local-kb-host`，包名为 [`dsh-local-kb-host`](https://www.npmjs.com/package/dsh-local-kb-host)。开发时也可以把 `packages/dsh-ai-kb` 作为本地插件目录安装。
-2. 新建 DSH 会话。插件会注册 `aikb_search`、`aikb_overview`、`aikb_stats`、`aikb_deposit`、`aikb_sync`、`aikb_rm`。
-3. 可选：配置 `dataDir` 和 `pythonPath`。默认数据目录在 Windows 为 `%LOCALAPPDATA%\ai-kb`，Linux/macOS 为 `~/.ai-kb`。
+2. 新建 DSH 会话。插件会注册 `aikb_search`、`aikb_overview`、`aikb_stats`、`aikb_import`、`aikb_deposit`、`aikb_sync`、`aikb_rm`，并在 Web UI 中提供「知识库」标签页。
+3. 可选：配置 `dataDir` 和 `pythonPath`；工具与只读视图共用这两项配置。默认数据目录在 Windows 为 `%LOCALAPPDATA%\ai-kb`，Linux/macOS 为 `~/.ai-kb`。
 
 不要同时启用 Host 插件和旧 MCP 壳，否则会重复注入使用说明。详见[插件指南](packages/dsh-ai-kb/README.md)。
 

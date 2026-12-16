@@ -1,9 +1,10 @@
 import { spawn } from 'node:child_process';
 import os from 'node:os';
 import path from 'node:path';
+import { apply as applyKnowledgeBaseView } from './view-server.js';
 
 export const name = 'ai-kb-host';
-export const inject = ['tools', 'systemPrompt'];
+export const inject = ['tools', 'systemPrompt', 'webServer'];
 
 const INSTRUCTIONS = `本机有一个可检索的本地资料库 ai-kb，按项目分区存放文档、交接记录、笔记与清单。工具：aikb_search / aikb_overview / aikb_stats / aikb_import / aikb_deposit / aikb_sync / aikb_rm。
 - 用户问本机项目的具体信息（配置、端口、命令、参数、文档内容、过去决定、清单）时，先 aikb_search；不确定库里有什么分区或主题时，先 aikb_overview 或 aikb_stats。
@@ -26,7 +27,7 @@ function defaultDataDir() {
 }
 
 function pythonCandidates(config) {
-  const custom = config.pythonPath || process.env.AI_KB_PYTHON;
+  const custom = config.pythonPath || process.env.AI_KB_PYTHON || process.env.DSH_KB_PYTHON;
   if (custom) return [[custom, []]];
   if (process.platform === 'win32') {
     return [['python', []], ['py', ['-3']]];
@@ -156,6 +157,12 @@ const TEXT_OUTPUT = {
 
 export function apply(ctx, config = {}) {
   const disposers = [];
+
+  applyKnowledgeBaseView(ctx, {
+    dataDir: config.dataDir || process.env.DSH_KB_HOME || defaultDataDir(),
+    dbPath: process.env.DSH_KB_DB || undefined,
+    pythonCommands: pythonCandidates(config),
+  });
 
   let guideDispose;
   let guideTimer;
@@ -375,4 +382,3 @@ export function apply(ctx, config = {}) {
     }
   };
 }
-
